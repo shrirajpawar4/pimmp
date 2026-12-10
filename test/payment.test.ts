@@ -12,6 +12,8 @@ import { claimTxid, DEFAULT_SPENT_TTL_SECONDS, storeChallenge } from '../src/rep
 import type { Bindings, ChallengeState, LegacyChallengeState, PimpEndpoint } from '../src/types.js'
 
 const originalFetch = globalThis.fetch
+const TX1 = `0x${'1'.repeat(64)}`
+const TX2 = `0x${'2'.repeat(64)}`
 
 afterEach(() => {
   mock.restoreAll()
@@ -144,12 +146,12 @@ describe('validateAndConsumePayment', () => {
       challengeId: 'challenge-1',
       endpoint: createEndpoint(),
       env: createEnv(),
-      txid: 'tx-1',
+      txid: TX1,
     })
 
     assert.deepEqual(result, { valid: false, error: 'transaction already spent' })
     assert.equal(verifyTransfer.mock.callCount(), 0)
-    assert.deepEqual(redis.commands, [[['get', 'spent:tx-1']]])
+    assert.deepEqual(redis.commands, [[['get', `spent:${TX1}`]]])
   })
 
   it('returns valid after transfer verification and successful atomic claim', async () => {
@@ -167,13 +169,13 @@ describe('validateAndConsumePayment', () => {
       challengeId: 'challenge-1',
       endpoint,
       env: createEnv(),
-      txid: 'tx-1',
+      txid: TX1,
     })
 
-    assert.deepEqual(result, { valid: true })
+    assert.deepEqual(result, { valid: true, txid: TX1 })
     assert.equal(verifyTransfer.mock.callCount(), 1)
     assert.deepEqual(redis.commands.at(-1), [
-      ['set', 'spent:tx-1', '1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS],
+      ['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS],
     ])
   })
 
@@ -192,13 +194,13 @@ describe('validateAndConsumePayment', () => {
       challengeId: 'challenge-1',
       endpoint,
       env: createEnv(),
-      txid: 'tx-1',
+      txid: TX1,
     })
 
     assert.deepEqual(result, { valid: false, error: 'transaction already spent' })
     assert.equal(verifyTransfer.mock.callCount(), 1)
     assert.deepEqual(redis.commands.at(-1), [
-      ['set', 'spent:tx-1', '1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS],
+      ['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS],
     ])
   })
 
@@ -216,7 +218,7 @@ describe('validateAndConsumePayment', () => {
       challengeId: 'challenge-1',
       endpoint,
       env: createEnv(),
-      txid: 'tx-1',
+      txid: TX1,
     })
 
     assert.deepEqual(result, {
@@ -224,7 +226,7 @@ describe('validateAndConsumePayment', () => {
       error: 'payment transfer did not match challenge',
     })
     assert.deepEqual(redis.commands, [
-      [['get', 'spent:tx-1']],
+      [['get', `spent:${TX1}`]],
       [['get', 'challenge:challenge-1']],
     ])
   })
@@ -234,19 +236,37 @@ describe('claimTxid', () => {
   it('uses Redis SET NX with the spent TTL and maps OK/null to booleans', async () => {
     const redis = mockRedis([{ result: 'OK' }, { result: null }])
 
-    assert.equal(await claimTxid(createEnv(), 'tx-1'), true)
-    assert.equal(await claimTxid(createEnv(), 'tx-2'), false)
+    assert.equal(await claimTxid(createEnv(), TX1, 'challenge-1'), true)
+    assert.equal(await claimTxid(createEnv(), TX2), false)
     assert.deepEqual(redis.commands, [
-      [['set', 'spent:tx-1', '1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS]],
-      [['set', 'spent:tx-2', '1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS]],
+      [['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS]],
+      [['set', `spent:${TX2}`, 'pending:unknown', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS]],
     ])
   })
 
   it('uses the configured spent TTL for Redis claims', async () => {
     const redis = mockRedis([{ result: 'OK' }])
 
-    assert.equal(await claimTxid(createEnv({ PIMP_SPENT_TTL_SECONDS: '42' }), 'tx-1'), true)
-    assert.deepEqual(redis.commands, [[['set', 'spent:tx-1', '1', 'nx', 'ex', 42]]])
+    assert.equal(
+      await claimTxid(createEnv({ PIMP_SPENT_TTL_SECONDS: '9999999' }), TX1, 'challenge-1'),
+      true,
+    )
+    assert.deepEqual(redis.commands, [
+      [['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', 9999999]],
+    ])
+  })
+
+  it('never uses a spent TTL below the challenge TTL plus one hour', async () => {
+    const redis = mockRedis([{ result: 'OK' }])
+
+    await claimTxid(createEnv({ PIMP_SPENT_TTL_SECONDS: '42' }), TX1, 'challenge-1')
+    assert.deepEqual(redis.commands, [
+      [['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', 300 + 3600]],
+    ])
+  })
+
+  it('defaults the spent TTL to 30 days', () => {
+    assert.equal(DEFAULT_SPENT_TTL_SECONDS, 2_592_000)
   })
 })
 

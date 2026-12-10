@@ -29,3 +29,17 @@ export function logError(stage: string, message: string) {
 export function logDivider(label: string) {
   console.log(`${DIM}──────────────── ${label} ────────────────${RESET}`)
 }
+
+/** Returns `host/path` only: query strings (which may carry credentials) are never logged. */
+export function redactUrl(value: string) {
+  try {
+    const url = new URL(value)
+    return `${url.host}${url.pathname}`
+  } catch {
+    return '[invalid-url]'
+  }
+}
+
+export function describeQuery(search: string) {
+  return search && search !== '?' ? '[redacted]' : '-'
+}

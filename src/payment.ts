@@ -1,19 +1,32 @@
 import { logError, logStage, logSuccess, logWarn } from './log.js'
 import { getPaymentAdapter } from './payments/index.js'
 import { matchRoutePrice } from './registry.js'
-import { claimTxid, getChallenge, isSpent } from './replay.js'
+import { claimTxid, getChallenge, getChallengeTtlSeconds, isSpent } from './replay.js'
 import type { Bindings, ChallengeState, LegacyChallengeState, PaymentCharge, PimpEndpoint } from './types.js'
+
+export const TXID_PATTERN = /^0x[0-9a-fA-F]{64}$/
+const CLOCK_SKEW_SECONDS = 30
+
+export type ConsumePaymentResult =
+  | { error: string; valid: false }
+  | { txid: string; valid: true }
 
 export async function validateAndConsumePayment(parameters: {
   challengeId: string
   endpoint: PimpEndpoint
   env: Bindings
   txid: string
-}) {
-  const { challengeId, endpoint, env, txid } = parameters
+}): Promise<ConsumePaymentResult> {
+  const { challengeId, endpoint, env } = parameters
+  if (typeof parameters.txid !== 'string' || !TXID_PATTERN.test(parameters.txid)) {
+    logWarn('VERIFY', `invalid txid format id=${endpoint.id} challenge=${challengeId}`)
+    return { valid: false, error: 'invalid transaction id' }
+  }
+  const rawTxid = parameters.txid
+  const txid = rawTxid.toLowerCase()
   logStage('VERIFY', `start id=${endpoint.id} challenge=${challengeId} txid=${txid}`)
 
-  if (await isSpent(env, txid)) {
+  if (await isSpent(env, rawTxid)) {
     logWarn('REPLAY', `reused txid=${txid} id=${endpoint.id}`)
     return { valid: false, error: 'transaction already spent' }
   }
@@ -21,6 +34,7 @@ export async function validateAndConsumePayment(parameters: {
   const resolution = resolvePaymentVerification({
     challenge: await getChallenge(env, challengeId),
     endpoint,
+    env,
   })
 
   if (!resolution.ok) {
@@ -42,6 +56,7 @@ export async function validateAndConsumePayment(parameters: {
     result = await resolution.adapter.verifyTransfer({
       challengeId,
       env,
+      notBefore: Math.floor(resolution.issuedAt / 1000) - CLOCK_SKEW_SECONDS,
       request: resolution.chargeRequest,
       txid,
     })
@@ -58,7 +73,7 @@ export async function validateAndConsumePayment(parameters: {
     return { valid: false, error: 'payment transfer did not match challenge' }
   }
 
-  if (!(await claimTxid(env, txid))) {
+  if (!(await claimTxid(env, txid, challengeId))) {
     logWarn('REPLAY', `atomic claim lost txid=${txid} id=${endpoint.id}`)
     return { valid: false, error: 'transaction already spent' }
   }
@@ -67,18 +82,20 @@ export async function validateAndConsumePayment(parameters: {
     'PAID',
     `verified id=${endpoint.id} txid=${txid} route=${resolution.matchedRoute.path} amount=${resolution.matchedRoute.priceAtomic} recipient=${resolution.chargeRequest.recipient}`,
   )
-  return { valid: true }
+  return { valid: true, txid }
 }
 
 export function resolvePaymentVerification(parameters: {
   challenge: ChallengeState | LegacyChallengeState | null
   endpoint: PimpEndpoint
+  env?: Pick<Bindings, 'PIMP_CHALLENGE_TTL_SECONDS' | 'USDC_BASE_REFERENCE_MODE'>
   now?: number
 }):
   | {
       ok: true
       adapter: ReturnType<typeof getPaymentAdapter>
       chargeRequest: PaymentCharge
+      issuedAt: number
       matchedRoute: NonNullable<ReturnType<typeof matchRoutePrice>>
     }
   | {
@@ -116,7 +133,7 @@ export function resolvePaymentVerification(parameters: {
     return { ok: false, error: 'challenge payment method mismatch' }
   }
 
-  const chargeRequest = adapter.buildChargeRequest(endpoint, matchedRoute)
+  const chargeRequest = adapter.buildChargeRequest(endpoint, matchedRoute, parameters.env)
   const storedChargeRequest = toStoredChargeRequest(challenge, endpoint)
   if (!storedChargeRequest || !adapter.matchesStoredChargeRequest(storedChargeRequest, chargeRequest)) {
     return { ok: false, error: 'challenge payment details mismatch' }
@@ -126,6 +143,10 @@ export function resolvePaymentVerification(parameters: {
     ok: true,
     adapter,
     chargeRequest: adapter.serializeChargeRequest(chargeRequest),
+    issuedAt:
+      'issuedAt' in challenge && typeof challenge.issuedAt === 'number'
+        ? challenge.issuedAt
+        : challenge.expiresAt - getChallengeTtlSeconds(parameters.env ?? {}) * 1000,
     matchedRoute,
   }
 }

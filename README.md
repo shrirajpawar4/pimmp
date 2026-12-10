@@ -38,7 +38,21 @@ Origin  ->  200 OK
 PIMPP   ->  200 OK + Payment-Receipt
 ```
 
-For `usdc-base`, verification checks the submitted transaction receipt for the expected USDC transfer on Base. For `tempo-usd`, verification checks a Tempo TIP-20 `TransferWithMemo` receipt log whose memo binds the payment to the challenge.
+For `usdc-base`, verification checks the submitted transaction receipt for the expected USDC transfer on Base, mined no earlier than the challenge was issued. Optionally (`USDC_BASE_REFERENCE_MODE=required`) the transfer calldata must also carry a reference derived from the challenge id. For `tempo-usd`, verification checks a Tempo TIP-20 `TransferWithMemo` receipt log whose memo binds the payment to the challenge.
+
+## Payment semantics
+
+Settlement is not delivery. PIMPP claims the transaction id atomically (`pending`) before forwarding, then decides based on what the upstream did:
+
+| Upstream outcome | Payment | `Payment-Receipt` | `x-pimpp-payment-status` | Counter |
+| --- | --- | --- | --- | --- |
+| 1xx-4xx except 429 (200, 201, 301, 400, 401, 403, 404, ...) | consumed | yes | `consumed` | paid calls +1 |
+| 5xx or 429 | released | no | `released` | released calls +1 |
+| Network error or timeout (`PIMP_UPSTREAM_TIMEOUT_MS`, default 30000) | released | no | `released` | released calls +1 |
+
+When a payment is released, the same credential can be resent until the challenge expires and the request will be verified again. Upstream 401/403/404 responses caused by a misconfigured provider are still consumed: this is a known limitation and the provider's responsibility. `GET /p/:id/status` reports `callCount` (paid) and `releasedCount`.
+
+See [SECURITY.md](SECURITY.md) for the security model and [AUDIT.md](AUDIT.md) for the full audit.
 
 ## What is included
 
@@ -46,7 +60,8 @@ For `usdc-base`, verification checks the submitted transaction receipt for the e
 - `@pimpp/usdc-base` payment method for USDC on Base
 - `@pimpp/tempo-usd` payment method for one-time Tempo TIP-20 transfers
 - `pimpp` CLI for registration and `402 -> pay -> retry`
-- Redis-backed replay protection using atomic transaction-id claims
+- Redis-backed replay protection using atomic transaction-id claims, with release/consume delivery semantics
+- `/g/*` gateway: a passthrough discovery proxy to services listed in the `mpp.dev` registry (it does not charge; the upstream service issues its own `402`)
 - agent demo showing how to call a paid endpoint from a tool
 
 ## Payment methods
@@ -55,6 +70,8 @@ For `usdc-base`, verification checks the submitted transaction receipt for the e
 - `tempo-usd`: TIP-20 stablecoin transfer on Tempo. PIMPP hashes the challenge id into a 32-byte memo and verifies the matching `TransferWithMemo` receipt log.
 
 `tempo-usd` currently supports one-shot charges only.
+
+Supported today: `usdc-base` on Base mainnet (chain id 8453) and `tempo-usd` on Tempo (chain ids 4217 and 42431), both one-shot charges. Planned or not supported: MPP sessions, streaming, vouchers, canonical `mppx` `tempo()` integration, endpoint update/delete and owner authentication.
 
 ## Tempo support status
 
@@ -259,7 +276,7 @@ npx tsx examples/agent-tool-demo.ts \
 ```
 
 The installable Codex skill for the gateway lives in `skills/pimpp`.
-Distribution details are documented in [docs/skill-install.md](/Users/shree/projects/pimmp/docs/skill-install.md).
+Distribution details are documented in [docs/skill-install.md](docs/skill-install.md).
 
 ## Local development
 
@@ -289,7 +306,11 @@ Optional Worker configuration and defaults:
 
 ```bash
 PIMP_CHALLENGE_TTL_SECONDS=300
-PIMP_SPENT_TTL_SECONDS=86400
+PIMP_SPENT_TTL_SECONDS=2592000        # 30 days; never below challenge TTL + 3600
+PIMP_UPSTREAM_TIMEOUT_MS=30000
+USDC_BASE_REFERENCE_MODE=off          # off | required (calldata reference, EOA wallets only)
+PIMP_REGISTER_RATE_LIMIT_PER_MIN=10
+PIMP_CHALLENGE_RATE_LIMIT_PER_MIN=120
 MPP_REGISTRY_URL=https://mpp.dev/api/services
 GATEWAY_CACHE_KEY=gateway:services:v1
 GATEWAY_CACHE_TTL_SECONDS=3600
@@ -304,7 +325,9 @@ USDC_CONFIRMATION_POLL_ATTEMPTS=10
 USDC_CONFIRMATION_BLOCKS=1
 ```
 
-TTL and polling values must be positive integers. Challenge state and replay prevention use Upstash Redis; replay prevention depends on the atomic `SET ... NX` claim for `spent:<txid>`.
+TTL and polling values must be positive integers. Challenge state, replay prevention, paid-call counters and rate limits use Upstash Redis; replay prevention depends on the atomic `SET ... NX` claim for `spent:<txid>` (txids are lowercased first).
+
+`USDC_BASE_REFERENCE_MODE=required` makes new `usdc-base` challenges carry `referenceStrategy: "calldata-suffix-keccak256"`; the client must append `keccak256(challengeId)` to the USDC `transfer` calldata. It is incompatible with smart-contract / ERC-4337 wallets (the transaction `to` is not the USDC contract). Challenges issued before a mode change are rejected after it.
 
 `PIMP_ENDPOINT_ID_LENGTH` must be between 6 and 64. `PIMP_MIN_PRICE_USDC` and `PIMP_MAX_PRICE_USDC` set registration price policy and must be positive decimal USDC values.
 
@@ -325,14 +348,14 @@ npm run dev
 
 ### CI/CD
 
-GitHub Actions runs typecheck and tests on pull requests and pushes to `main`.
-Pushes to `main` deploy the Worker after checks pass.
+GitHub Actions runs typecheck, tests and a `wrangler deploy --dry-run` bundle check on pull requests and pushes to `main`.
+Pushes to `main` deploy the Worker after checks pass. The deploy job first reports (by name only) which required secrets are missing.
 
 Set these GitHub repository secrets before enabling deploys:
 
 ```bash
 CLOUDFLARE_ACCOUNT_ID=              # Cloudflare account id
-CLOUDFLARE_API_TOKEN=               # API token allowed to deploy Workers and read/write KV config
+CLOUDFLARE_API_TOKEN=               # needs Workers Scripts:Edit, Workers KV Storage:Edit, Account Settings:Read
 ENDPOINTS_KV_NAMESPACE_ID=          # production ENDPOINTS KV namespace id
 GATEWAY_CACHE_KV_NAMESPACE_ID=      # production GATEWAY_CACHE KV namespace id
 ```
@@ -391,11 +414,15 @@ examples/
 
 ## Security notes
 
+Full model: [SECURITY.md](SECURITY.md). Audit: [AUDIT.md](AUDIT.md).
+
 - upstream auth data is encrypted before storage
-- payment transaction ids are atomically claimed after verification to prevent replay
-- Tempo transfer memos bind payments to the challenge id
-- `Authorization` is stripped before forwarding upstream
-- obvious localhost and private-network targets are blocked
+- payment transaction ids are lowercased and atomically claimed after verification to prevent replay
+- Tempo transfer memos bind payments to the challenge id; Base transfers must be mined after the challenge was issued (and optionally carry a calldata reference)
+- `Authorization`, cookies, `cf-*`, spoofable forwarding headers and hop-by-hop headers are stripped before forwarding upstream; upstream `Set-Cookie` is dropped and responses get `nosniff` plus `Content-Security-Policy: sandbox`
+- localhost, private, reserved, IPv6-literal, single-label and wildcard-DNS origins are blocked at registration and again at proxy time
+- registration and challenge issuance are rate limited per IP via Redis (also add Cloudflare WAF rate limiting)
+- logs never contain query-string values
 
 ## License
 
