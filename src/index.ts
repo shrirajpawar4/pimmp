@@ -1,13 +1,20 @@
 import { Hono } from 'hono'
-import { USDC_BASE_ADDRESS } from '@pimpp/usdc-base'
+import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 
 import { parseOptionalString } from './config.js'
 import { handleGateway } from './gateway.js'
-import { getEndpoint, registerEndpoint } from './registry.js'
-import { logDivider, logStage, logSuccess } from './log.js'
+import {
+  MAX_REGISTER_BODY_BYTES,
+  RegistrationInternalError,
+  getEndpoint,
+  parseRegisterEndpointInput,
+  registerEndpoint,
+} from './registry.js'
+import { describeQuery, logDivider, logError, logStage, logSuccess, logWarn } from './log.js'
 import { handleProxyRequest } from './proxy.js'
+import { checkRateLimit, getCallCounts, getRegisterRateLimit } from './replay.js'
 import { getProxyTemplates } from './templates/index.js'
-import type { Bindings, RegisterEndpointInput } from './types.js'
+import type { Bindings } from './types.js'
 
 const app = new Hono<{ Bindings: Bindings }>()
 
@@ -33,10 +40,30 @@ app.get('/templates', (c) =>
 
 app.get('/.well-known/payment', (c) =>
   c.json({
+    // Legacy top-level fields (usdc-base) kept for backward compatibility.
     intent: 'charge',
     method: 'usdc-base',
     network: 'base',
     token: USDC_BASE_ADDRESS,
+    methods: [
+      {
+        intent: 'charge',
+        method: 'usdc-base',
+        network: 'base',
+        chainId: USDC_BASE_CHAIN_ID,
+        token: USDC_BASE_ADDRESS,
+      },
+      ...(c.env.TEMPO_RPC_URL
+        ? [
+            {
+              intent: 'charge',
+              method: 'tempo-usd',
+              network: 'tempo',
+              chainId: getTempoChainIdOrNull(c.env),
+            },
+          ]
+        : []),
+    ],
   }),
 )
 
@@ -48,9 +75,37 @@ app.use('*', async (c, next) => {
 })
 
 app.post('/register', async (c) => {
-  const body = (await c.req.json()) as RegisterEndpointInput
+  const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
   try {
-    const registered = await registerEndpoint(c.env, c.req.url, body)
+    const limit = await checkRateLimit(c.env, `register:${ip}`, getRegisterRateLimit(c.env))
+    if (!limit.allowed) {
+      return c.json({ error: 'rate limit exceeded' }, 429, { 'retry-after': String(limit.retryAfter) })
+    }
+  } catch (error) {
+    // Fail closed: unauthenticated writes must not bypass the limiter.
+    logError('REGISTER', `rate limiter unavailable error=${error instanceof Error ? error.message : String(error)}`)
+    return c.json({ error: 'registration temporarily unavailable' }, 503, { 'retry-after': '5' })
+  }
+
+  const declaredLength = Number(c.req.header('content-length') ?? '0')
+  if (declaredLength > MAX_REGISTER_BODY_BYTES) {
+    return c.json({ error: 'request body too large' }, 413)
+  }
+  const text = await c.req.text()
+  if (new TextEncoder().encode(text).length > MAX_REGISTER_BODY_BYTES) {
+    return c.json({ error: 'request body too large' }, 413)
+  }
+
+  let body: unknown
+  try {
+    body = JSON.parse(text)
+  } catch {
+    return c.json({ error: 'invalid JSON body' }, 400)
+  }
+
+  try {
+    const input = parseRegisterEndpointInput(body)
+    const registered = await registerEndpoint(c.env, c.req.url, input)
     logDivider('endpoint registered')
     logSuccess('REGISTER', `id=${registered.id} url=${registered.proxiedBaseUrl}`)
     return c.json({
@@ -58,19 +113,33 @@ app.post('/register', async (c) => {
       instructions: getRegisterInstructions(c.env),
     })
   } catch (error) {
-    return c.json(
-      { error: error instanceof Error ? error.message : 'registration failed' },
-      400,
-    )
+    if (error instanceof RegistrationInternalError || !(error instanceof Error)) {
+      logError('REGISTER', `unexpected failure error=${error instanceof Error ? error.message : String(error)}`)
+      return c.json({ error: 'registration failed' }, 500)
+    }
+    return c.json({ error: error.message }, 400)
   }
 })
 
 app.get('/p/:id/status', async (c) => {
   const endpoint = await getEndpoint(c.env, c.req.param('id'))
   if (!endpoint) return c.json({ error: 'not found' }, 404)
-  logStage('STATUS', `id=${endpoint.id} calls=${endpoint.callCount}`)
+
+  let callCount = endpoint.callCount
+  let releasedCount = 0
+  let partial = false
+  try {
+    const counts = await getCallCounts(c.env, endpoint.id)
+    callCount += counts.paid
+    releasedCount = counts.released
+  } catch (error) {
+    partial = true
+    logWarn('STATUS', `counters unavailable error=${error instanceof Error ? error.message : String(error)}`)
+  }
+  logStage('STATUS', `id=${endpoint.id} calls=${callCount}`)
   return c.json({
-    callCount: endpoint.callCount,
+    callCount,
+    ...(partial ? { callCountPartial: true } : { releasedCount }),
     createdAt: endpoint.createdAt,
     originHost: new URL(endpoint.originUrl).host,
     owner: endpoint.owner,
@@ -95,9 +164,16 @@ app.all('/p/:id/*', async (c) => {
   logDivider('incoming request')
   logStage(
     'REQUEST',
-    `id=${endpoint.id} method=${c.req.method} path=${suffix || '/'} query=${new URL(c.req.url).search || '-'}`,
+    `id=${endpoint.id} method=${c.req.method} path=${suffix || '/'} query=${describeQuery(new URL(c.req.url).search)}`,
   )
-  return handleProxyRequest(c.req.raw, c.env, endpoint, suffix)
+  let waitUntil: ((promise: Promise<unknown>) => void) | undefined
+  try {
+    const ctx = c.executionCtx
+    waitUntil = (promise) => ctx.waitUntil(promise)
+  } catch {
+    // No execution context (tests, Node): bookkeeping runs inline.
+  }
+  return handleProxyRequest(c.req.raw, c.env, endpoint, suffix, waitUntil)
 })
 
 export default app
@@ -118,4 +194,9 @@ function getRegisterInstructions(env: Pick<Bindings, 'PIMP_REGISTER_INSTRUCTIONS
     env.PIMP_REGISTER_INSTRUCTIONS,
     'Call one of the proxied URLs. Unpaid requests receive a 402 MPP challenge.',
   )
+}
+
+function getTempoChainIdOrNull(env: Bindings) {
+  const parsed = Number.parseInt(env.TEMPO_CHAIN_ID ?? '', 10)
+  return Number.isInteger(parsed) ? parsed : null
 }

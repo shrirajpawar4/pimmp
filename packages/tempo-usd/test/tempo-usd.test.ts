@@ -11,6 +11,7 @@ import {
   tempoUsdClient,
   tempoUsdMethod,
   tempoUsdRequestSchema,
+  verifyTransferWithRpc,
 } from '../src/index.js'
 
 const TOKEN = getAddress('0x1111111111111111111111111111111111111111')
@@ -182,5 +183,108 @@ describe('receiptMatchesTransferWithReference', () => {
       matches: false,
       missingReference: true,
     })
+  })
+})
+
+describe('receiptMatchesTransferWithReference rejections', () => {
+  const memoLog = (overrides: { address?: string; amount?: bigint; memo?: `0x${string}`; to?: string } = {}) => ({
+    address: overrides.address ?? TOKEN,
+    data: encodeAbiParameters([{ name: 'amount', type: 'uint256' }], [overrides.amount ?? 1000000n]),
+    topics: encodeEventTopics({
+      abi: tempoTip20TransferAbi,
+      eventName: 'TransferWithMemo',
+      args: {
+        from: FROM,
+        memo: overrides.memo ?? deriveChallengeReference('challenge-5'),
+        to: (overrides.to ?? RECIPIENT) as `0x${string}`,
+      },
+    }) as readonly `0x${string}`[],
+  })
+  const match = (log: ReturnType<typeof memoLog>) =>
+    receiptMatchesTransferWithReference({
+      expectedAmount: '1000000',
+      expectedMemo: deriveChallengeReference('challenge-5'),
+      expectedRecipient: RECIPIENT,
+      expectedToken: TOKEN,
+      logs: [log],
+    })
+
+  it('accepts the exact memo, token, recipient and amount', () => {
+    assert.equal(match(memoLog()).matches, true)
+  })
+
+  it('rejects a wrong memo', () => {
+    assert.equal(match(memoLog({ memo: deriveChallengeReference('other') })).matches, false)
+  })
+
+  it('rejects a wrong token', () => {
+    assert.equal(
+      match(memoLog({ address: '0x3333333333333333333333333333333333333333' })).matches,
+      false,
+    )
+  })
+
+  it('rejects a wrong recipient', () => {
+    assert.equal(
+      match(memoLog({ to: '0x3333333333333333333333333333333333333333' })).matches,
+      false,
+    )
+  })
+
+  it('rejects a wrong amount', () => {
+    assert.equal(match(memoLog({ amount: 999999n })).matches, false)
+    assert.equal(match(memoLog({ amount: 1000001n })).matches, false)
+  })
+})
+
+describe('tempo verifyTransferWithRpc notBefore', () => {
+  const request = tempoUsdRequestSchema.parse({
+    amount: '1000000',
+    currency: 'usd',
+    recipient: RECIPIENT,
+    methodDetails: {
+      chainId: 42431,
+      network: 'tempo',
+      referenceStrategy: 'challenge-id-keccak256',
+      token: TOKEN,
+    },
+  })
+  const client = (timestamp: bigint) => ({
+    async getBlock() {
+      return { timestamp }
+    },
+    async getTransactionReceipt() {
+      return {
+        blockNumber: 1n,
+        logs: [
+          {
+            address: TOKEN,
+            data: encodeAbiParameters([{ name: 'amount', type: 'uint256' }], [1000000n]),
+            topics: encodeEventTopics({
+              abi: tempoTip20TransferAbi,
+              eventName: 'TransferWithMemo',
+              args: { from: FROM, memo: deriveChallengeReference('challenge-6'), to: RECIPIENT },
+            }) as readonly `0x${string}`[],
+          },
+        ],
+        status: 'success' as const,
+      }
+    },
+  })
+
+  it('rejects a transfer mined before notBefore', async () => {
+    const result = await verifyTransferWithRpc(
+      { challengeId: 'challenge-6', notBefore: 2_000, request, txid: `0x${'a'.repeat(64)}` },
+      { client: client(1_000n) },
+    )
+    assert.equal(result.valid, false)
+  })
+
+  it('accepts a transfer mined after notBefore', async () => {
+    const result = await verifyTransferWithRpc(
+      { challengeId: 'challenge-6', notBefore: 2_000, request, txid: `0x${'a'.repeat(64)}` },
+      { client: client(2_500n) },
+    )
+    assert.equal(result.valid, true)
   })
 })

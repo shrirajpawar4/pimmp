@@ -7,6 +7,8 @@ import {
   type VerifyTransferResult,
   USDC_BASE_ADDRESS,
   USDC_BASE_CHAIN_ID,
+  USDC_REFERENCE_STRATEGY,
+  deriveCalldataReference,
   receiptMatchesTransfer,
   usdcBaseMethod,
 } from './shared.js'
@@ -23,8 +25,16 @@ export type UsdcBaseServerOptions = {
   verifyTransfer?: VerifyTransferFn
 }
 
+// 4-byte selector + address word + amount word + 32-byte reference suffix
+const REFERENCED_TRANSFER_INPUT_LENGTH = 2 + (4 + 32 + 32 + 32) * 2
+
 type RpcClient = {
+  getBlock(parameters: { blockNumber: bigint }): Promise<{ timestamp: bigint }>
   getBlockNumber(): Promise<bigint>
+  getTransaction(parameters: { hash: `0x${string}` }): Promise<{
+    input: `0x${string}`
+    to?: string | null
+  }>
   getTransactionReceipt(parameters: { hash: `0x${string}` }): Promise<{
     blockNumber: bigint
     logs: Parameters<typeof receiptMatchesTransfer>[0]['logs']
@@ -45,8 +55,11 @@ type VerifyTransferWithRpcParameters = {
       chainId: number
       network: 'base'
       token: string
+      referenceStrategy?: typeof USDC_REFERENCE_STRATEGY
     }
   }
+  /** Unix seconds. Transfers mined in a block older than this are rejected. */
+  notBefore?: number
   rpcUrl?: string
   txid: string
 }
@@ -145,6 +158,27 @@ export async function verifyTransferWithRpc(
 
   if (currentBlock - receipt.blockNumber < requiredConfirmations) {
     return { txid, valid: false }
+  }
+
+  if (parameters.notBefore !== undefined) {
+    const block = await client.getBlock({ blockNumber: receipt.blockNumber })
+    if (block.timestamp < BigInt(parameters.notBefore)) {
+      return { txid, valid: false }
+    }
+  }
+
+  if (request.methodDetails.referenceStrategy === USDC_REFERENCE_STRATEGY) {
+    const transaction = await client.getTransaction({ hash: txid as `0x${string}` })
+    if (!transaction.to || !isAddressEqual(getAddress(transaction.to), USDC_BASE_ADDRESS)) {
+      return { txid, valid: false }
+    }
+    if (transaction.input.length !== REFERENCED_TRANSFER_INPUT_LENGTH) {
+      return { txid, valid: false }
+    }
+    const suffix = `0x${transaction.input.slice(-64)}`.toLowerCase()
+    if (suffix !== deriveCalldataReference(parameters.challengeId).toLowerCase()) {
+      return { txid, valid: false }
+    }
   }
 
   const matched = receiptMatchesTransfer({

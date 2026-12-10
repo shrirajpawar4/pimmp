@@ -1,6 +1,6 @@
 import type { Bindings, MppService } from './types.js'
 import { parseOptionalPositiveInteger, parseOptionalUrl } from './config.js'
-import { logStage, logSuccess, logWarn } from './log.js'
+import { describeQuery, logStage, logSuccess, logWarn, redactUrl } from './log.js'
 
 const GATEWAY_CACHE_KEY = 'gateway:services:v1'
 const DEFAULT_GATEWAY_CACHE_TTL_SECONDS = 3600
@@ -123,7 +123,7 @@ async function proxyGatewayRequest(request: Request, env: Bindings) {
   const { serviceId, suffix } = parseGatewayPath(url.pathname)
   logStage(
     'GATEWAY',
-    `request service=${serviceId} method=${request.method} path=${suffix || '/'} query=${url.search || '-'}`,
+    `request service=${serviceId} method=${request.method} path=${suffix || '/'} query=${describeQuery(url.search)}`,
   )
   const services = await getGatewayServices(env)
   const service = services.find((entry) => entry.id === serviceId)
@@ -144,16 +144,16 @@ async function proxyGatewayRequest(request: Request, env: Bindings) {
     upstreamInit.duplex = 'half'
   }
   const upstreamRequest = new Request(upstreamUrl, upstreamInit)
-  logStage('GATEWAY_PROXY', `forward service=${serviceId} upstream=${upstreamUrl}`)
+  logStage('GATEWAY_PROXY', `forward service=${serviceId} upstream=${redactUrl(upstreamUrl)}`)
   const upstreamResponse = await fetch(upstreamRequest)
   if (upstreamResponse.status === 404) {
-    logWarn('GATEWAY_PROXY', `upstream 404 service=${serviceId} upstream=${upstreamUrl}`)
+    logWarn('GATEWAY_PROXY', `upstream 404 service=${serviceId} upstream=${redactUrl(upstreamUrl)}`)
   } else if (upstreamResponse.status === 402) {
     logStage('GATEWAY_PROXY', `upstream 402 passthrough service=${serviceId}`)
   } else {
     logSuccess(
       'GATEWAY_PROXY',
-      `status=${upstreamResponse.status} service=${serviceId} upstream=${upstreamUrl}`,
+      `status=${upstreamResponse.status} service=${serviceId} upstream=${redactUrl(upstreamUrl)}`,
     )
   }
   return upstreamResponse

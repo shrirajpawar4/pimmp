@@ -1,6 +1,7 @@
 import {
   USDC_BASE_ADDRESS,
   USDC_BASE_CHAIN_ID,
+  USDC_REFERENCE_STRATEGY,
   usdcBase,
   usdcBaseRequestSchema,
   verifyTransferWithRpc,
@@ -22,7 +23,7 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
       verifyTransfer,
     })
   },
-  buildChargeRequest(endpoint, matchedRoute) {
+  buildChargeRequest(endpoint, matchedRoute, env) {
     if (endpoint.payment.method !== 'usdc-base') {
       throw new Error(`Unsupported payment method: ${endpoint.payment.method}`)
     }
@@ -36,6 +37,9 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
         chainId: endpoint.payment.chainId,
         network: endpoint.payment.network,
         token: endpoint.payment.token,
+        ...(env && getUsdcReferenceMode(env) === 'required'
+          ? { referenceStrategy: USDC_REFERENCE_STRATEGY }
+          : {}),
       },
     }
   },
@@ -49,6 +53,9 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
         chainId: request.methodDetails.chainId,
         network: request.methodDetails.network,
         token: request.methodDetails.token,
+        ...(request.methodDetails.referenceStrategy
+          ? { referenceStrategy: request.methodDetails.referenceStrategy }
+          : {}),
       },
     }
   },
@@ -67,8 +74,9 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
     }
 
     const storedMethodDetails = stored.methodDetails
-    const { chainId, network, token } = parsedRequest.methodDetails
+    const { chainId, network, referenceStrategy, token } = parsedRequest.methodDetails
     return (
+      storedMethodDetails.referenceStrategy === referenceStrategy &&
       typeof storedMethodDetails.chainId === 'number' &&
       storedMethodDetails.chainId === chainId &&
       storedMethodDetails.network === network &&
@@ -77,9 +85,10 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
     )
   },
   async verifyTransfer(parameters) {
-    const { challengeId, env, request, txid } = parameters
+    const { challengeId, env, notBefore, request, txid } = parameters
     return verifyTransferWithRpc({
       challengeId,
+      notBefore,
       confirmationBlocks: getUsdcConfirmationBlocks(env),
       confirmationPollAttempts: getUsdcConfirmationPollAttempts(env),
       confirmationPollIntervalMs: getUsdcConfirmationPollIntervalMs(env),
@@ -115,6 +124,13 @@ export function normalizeUsdcBasePaymentInput(
   }
 
   return createDefaultUsdcBasePayment(payment.recipient)
+}
+
+export function getUsdcReferenceMode(env: Pick<Bindings, 'USDC_BASE_REFERENCE_MODE'>) {
+  const value = env.USDC_BASE_REFERENCE_MODE
+  if (value === undefined || value === '' || value === 'off') return 'off'
+  if (value === 'required') return 'required'
+  throw new Error('USDC_BASE_REFERENCE_MODE must be off or required')
 }
 
 function addressesMatch(left: string, right: string) {

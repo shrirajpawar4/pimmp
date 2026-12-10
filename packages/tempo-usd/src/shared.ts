@@ -53,7 +53,7 @@ export const tempoUsdRequestSchema = z.object({
 })
 
 export const tempoUsdCredentialPayloadSchema = z.object({
-  txid: z.string(),
+  txid: z.hash(),
 })
 
 export const tempoUsdMethod = Method.from({
