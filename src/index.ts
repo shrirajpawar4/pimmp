@@ -53,16 +53,6 @@ app.get('/.well-known/payment', (c) =>
         chainId: USDC_BASE_CHAIN_ID,
         token: USDC_BASE_ADDRESS,
       },
-      ...(c.env.TEMPO_RPC_URL
-        ? [
-            {
-              intent: 'charge',
-              method: 'tempo-usd',
-              network: 'tempo',
-              chainId: getTempoChainIdOrNull(c.env),
-            },
-          ]
-        : []),
     ],
   }),
 )
@@ -194,9 +184,4 @@ function getRegisterInstructions(env: Pick<Bindings, 'PIMP_REGISTER_INSTRUCTIONS
     env.PIMP_REGISTER_INSTRUCTIONS,
     'Call one of the proxied URLs. Unpaid requests receive a 402 MPP challenge.',
   )
-}
-
-function getTempoChainIdOrNull(env: Bindings) {
-  const parsed = Number.parseInt(env.TEMPO_CHAIN_ID ?? '', 10)
-  return Number.isInteger(parsed) ? parsed : null
 }

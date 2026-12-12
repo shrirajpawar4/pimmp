@@ -2,7 +2,7 @@
   "name": "pimpp",
   "private": true,
   "version": "0.1.0",
-  "description": "Transparent MPP payment proxy for HTTP APIs using USDC on Base and Tempo stablecoins.",
+  "description": "Transparent MPP payment proxy for HTTP APIs using USDC on Base.",
   "license": "MIT",
   "keywords": [
     "mpp",
@@ -10,7 +10,6 @@
     "machine-payments",
     "usdc",
     "base",
-    "tempo",
     "ai-agents",
     "cloudflare-workers",
     "api-monetization"
@@ -34,7 +33,7 @@
     "demo:upstream": "tsx scripts/demo-upstream.ts",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit --project tsconfig.json",
-    "test": "tsx --test test/**/*.test.ts packages/usdc-base/test/**/*.test.ts packages/tempo-usd/test/**/*.test.ts"
+    "test": "tsx --test test/**/*.test.ts packages/usdc-base/test/**/*.test.ts"
   },
   "dependencies": {
     "@upstash/redis": "^1.35.3",

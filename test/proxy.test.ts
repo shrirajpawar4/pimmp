@@ -6,7 +6,7 @@ import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 
 import { buildUpstreamUrl, createChallengeState } from '../src/proxy.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
-import { registerEndpoint } from '../src/registry.js'
+import { parseRegisterEndpointInput, registerEndpoint } from '../src/registry.js'
 
 describe('buildUpstreamUrl', () => {
   it('joins base paths and merges query params', () => {
@@ -132,61 +132,20 @@ describe('registerEndpoint', () => {
     )
   })
 
-  it('stores a tempo-usd payment configuration when provided', async () => {
-    const writes: Array<{ key: string; value: string }> = []
-    const endpoints = {
-      async get() {
-        return null
-      },
-      async put(key: string, value: string) {
-        writes.push({ key, value })
-      },
-    } as unknown as KVNamespace
-    const result = await registerEndpoint(
-      {
-        BASE_RPC_URL: 'https://mainnet.base.org',
-        ENDPOINTS: endpoints,
-        GATEWAY_CACHE: endpoints,
-        PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
-        PIMP_DESTINATION_WALLET: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-        PIMP_SECRET: 'secret',
-        TEMPO_CHAIN_ID: '42431',
-        TEMPO_RPC_URL: 'https://rpc.moderato.tempo.xyz',
-        UPSTASH_REDIS_REST_TOKEN: 'token',
-        UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
-      } as unknown as Parameters<typeof registerEndpoint>[0],
-      'https://pimpp.fun/register',
-      {
-        baseUrl: 'https://api.example.com/v1',
-        payment: {
-          method: 'tempo-usd',
-          recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-          token: getAddress('0x1111111111111111111111111111111111111111'),
-        },
-        routePricesUsdc: {
-          '/search': '0.01',
-        },
-      },
+  it('rejects tempo-usd registration with an explicit message', () => {
+    assert.throws(
+      () =>
+        parseRegisterEndpointInput({
+          baseUrl: 'https://api.example.com/v1',
+          payment: {
+            method: 'tempo-usd',
+            recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
+            token: getAddress('0x1111111111111111111111111111111111111111'),
+          },
+          routePricesUsdc: { '/search': '0.01' },
+        }),
+      /payment method tempo-usd is no longer supported; use usdc-base/,
     )
-
-    assert.equal(result.proxiedBaseUrl, `https://pimpp.fun/p/${result.id}`)
-    assert.deepEqual(result.owner, {
-      type: 'wallet',
-      chainId: 42431,
-      address: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-    })
-    assert.equal(writes.length, 1)
-
-    const stored = JSON.parse(writes[0].value)
-    assert.deepEqual(stored.payment, {
-      method: 'tempo-usd',
-      recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-      currency: 'usd',
-      network: 'tempo',
-      chainId: 42431,
-      token: getAddress('0x1111111111111111111111111111111111111111'),
-    })
-    assert.deepEqual(stored.owner, result.owner)
   })
 })
 
