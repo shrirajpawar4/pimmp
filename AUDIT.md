@@ -10,7 +10,7 @@ Status legend: **fixed** (code change in the working tree, not committed or depl
 
 1. `GET|POST /p/:id/*` (`src/index.ts`) loads the endpoint from KV `ENDPOINTS` (`src/registry.ts#getEndpoint`) and decrypts stored upstream headers and query values with AES-GCM (`src/crypto.ts`).
 2. `matchRoutePrice` selects the price (exact route path, or a flat `priceAtomic`). Unregistered routes return 404 without a challenge.
-3. A payment adapter (`src/payments/{usdc-base,tempo-usd}.ts`) builds the charge request. `createPaymentHandler` (`src/mpp.ts`) builds `Mppx.create({ methods, realm, secretKey: PIMP_SECRET })`.
+3. A payment adapter (`src/payments/usdc-base.ts`) builds the charge request. `createPaymentHandler` (`src/mpp.ts`) builds `Mppx.create({ methods, realm, secretKey: PIMP_SECRET })`.
 4. Without a credential mppx returns an HMAC-bound 402 challenge (default expiry 5 minutes). The proxy stores a `ChallengeState` in Redis `challenge:{id}` (now including `issuedAt`).
 5. With a credential mppx checks the HMAC, expiry and payload schema (`node_modules/mppx/dist/server/Mppx.js`, approx. lines 200-300: the credential's challenge must equal the recomputed challenge, then expiry, then payload schema, then our `verify`). `verify` calls `validateAndConsumePayment` (`src/payment.ts`).
 6. The proxy forwards upstream with a timeout and classifies the outcome (`classifyDelivery`): consume (finalize marker, count paid call, attach `Payment-Receipt`) or release (delete marker, no receipt).
@@ -19,7 +19,7 @@ Status legend: **fixed** (code change in the working tree, not committed or depl
 
 `validateAndConsumePayment`: validate and lowercase txid -> `isSpent` fast check (lowercase and legacy raw key) -> load challenge, `resolvePaymentVerification` (endpoint, route, method, charge details, expiry) -> adapter `verifyTransfer` over RPC with `notBefore = issuedAt - 30s` -> atomic `SET spent:{txid} pending:{challengeId} NX EX` (the replay security boundary) -> forward -> `finalizeTxid` (`consumed`) or `releaseTxid` (compare-and-delete Lua).
 
-Base verification (`packages/usdc-base/src/server.ts#verifyTransferWithRpc`): successful receipt, confirmations, a USDC `Transfer` log to the recipient for the exact amount, block timestamp not before `notBefore`, and in strict mode a calldata suffix `keccak256(challengeId)` with `tx.to == USDC`. Tempo verification (`packages/tempo-usd/src/server.ts`): `TransferWithMemo` with memo `keccak256(challengeId)`, recipient, amount and token; also honours `notBefore`.
+Base verification (`packages/usdc-base/src/server.ts#verifyTransferWithRpc`): successful receipt, confirmations, a USDC `Transfer` log to the recipient for the exact amount, block timestamp not before `notBefore`, and in strict mode a calldata suffix `keccak256(challengeId)` with `tx.to == USDC`.
 
 ### Data storage
 
@@ -36,7 +36,7 @@ Base verification (`packages/usdc-base/src/server.ts#verifyTransferWithRpc`): su
 
 - Client <-> Worker: untrusted. Challenges are HMAC-bound (mppx) so amounts cannot be forged.
 - Worker <-> upstream: provider-controlled. Responses are sanitized; requests are stripped of client credentials.
-- Worker <-> RPC providers (`BASE_RPC_URL`, `TEMPO_RPC_URL`): **trusted for chain state**. A malicious or compromised provider can forge receipts.
+- Worker <-> RPC providers (`BASE_RPC_URL`): **trusted for chain state**. A malicious or compromised provider can forge receipts.
 - Worker <-> Upstash Redis: trusted; availability failures fail closed on the payment path.
 - Worker <-> `mpp.dev` registry: trusted for service URLs in `/g/*`; cached in KV.
 
@@ -163,3 +163,5 @@ Now returns `methods: [usdc-base (chain 8453, USDC), tempo-usd (if TEMPO_RPC_URL
 - 401/403/404 caused by provider misconfiguration consume the payment.
 - Switching `USDC_BASE_REFERENCE_MODE` invalidates in-flight challenges (up to one challenge TTL).
 - The pending marker of a crashed Worker invocation blocks retries until the challenge expires; the payer cannot retry afterwards.
+
+Note, 2026-12-12: tempo-usd removed (no endpoints used it). Remaining Tempo references above are historical.

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { afterEach, describe, it } from 'node:test'
 import { getAddress } from 'viem'
+import { USDC_BASE_ADDRESS } from '@pimpp/usdc-base'
 
 import app from '../src/index.js'
 import {
@@ -320,10 +321,7 @@ describe('index routing', () => {
 
   it('returns payment metadata from the endpoint status route', async () => {
     installFetch(new FakeRedis())
-    const env = createEnv({
-      TEMPO_CHAIN_ID: '42431',
-      TEMPO_RPC_URL: 'https://rpc.moderato.tempo.xyz',
-    })
+    const env = createEnv()
 
     const registerResponse = await app.request(
       'https://pimpp.dev/register',
@@ -335,9 +333,8 @@ describe('index routing', () => {
         body: JSON.stringify({
           baseUrl: 'https://api.example.com/v1',
           payment: {
-            method: 'tempo-usd',
+            method: 'usdc-base',
             recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-            token: getAddress('0x1111111111111111111111111111111111111111'),
           },
           routePricesUsdc: {
             '/search': '0.01',
@@ -358,7 +355,7 @@ describe('index routing', () => {
     }
     assert.deepEqual(registered.owner, {
       type: 'wallet',
-      chainId: 42431,
+      chainId: 8453,
       address: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
     })
     const statusResponse = await app.request(`https://pimpp.dev/p/${registered.id}/status`, {}, env)
@@ -392,21 +389,74 @@ describe('index routing', () => {
       originHost: 'api.example.com',
       owner: {
         type: 'wallet',
-        chainId: 42431,
+        chainId: 8453,
         address: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
       },
       payment: {
-        chainId: 42431,
-        currency: 'usd',
-        method: 'tempo-usd',
-        network: 'tempo',
+        chainId: 8453,
+        currency: 'usdc',
+        method: 'usdc-base',
+        network: 'base',
         recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-        token: getAddress('0x1111111111111111111111111111111111111111'),
+        token: USDC_BASE_ADDRESS,
       },
       routePricesAtomic: {
         '/search': '10000',
       },
     })
+  })
+
+  it('rejects tempo-usd registration with an explicit 400', async () => {
+    installFetch(new FakeRedis())
+    const response = await app.request(
+      'https://pimpp.dev/register',
+      {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: 'https://api.example.com/v1',
+          payment: {
+            method: 'tempo-usd',
+            recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
+            token: getAddress('0x1111111111111111111111111111111111111111'),
+          },
+          routePricesUsdc: { '/search': '0.01' },
+        }),
+      },
+      createEnv(),
+    )
+    assert.equal(response.status, 400)
+    assert.deepEqual(await response.json(), {
+      error: 'payment method tempo-usd is no longer supported; use usdc-base',
+    })
+  })
+
+  it('returns 410 at the proxy for a stored tempo-usd endpoint', async () => {
+    installFetch(new FakeRedis())
+    const wallet = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
+    const env = createEnv({
+      ENDPOINTS: createKvNamespace({
+        legacy1: JSON.stringify({
+          callCount: 0,
+          createdAt: 1,
+          id: 'legacy1',
+          originUrl: 'https://api.example.com/v1',
+          owner: { type: 'wallet', chainId: 42431, address: wallet },
+          payment: {
+            method: 'tempo-usd',
+            recipient: wallet,
+            currency: 'usd',
+            network: 'tempo',
+            chainId: 42431,
+            token: getAddress('0x1111111111111111111111111111111111111111'),
+          },
+          routePricesAtomic: { '/search': '10000' },
+        }),
+      }),
+    })
+    const response = await app.request('https://pimpp.dev/p/legacy1/search', {}, env)
+    assert.equal(response.status, 410)
+    assert.deepEqual(await response.json(), { error: 'payment method no longer supported' })
   })
 
   it('rejects registration without a recipient wallet', async () => {
@@ -471,8 +521,6 @@ function createEnv(overrides: Partial<Bindings> = {}): Bindings {
     PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
     PIMP_DESTINATION_WALLET: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
     PIMP_SECRET: 'secret',
-    TEMPO_CHAIN_ID: '42431',
-    TEMPO_RPC_URL: 'https://rpc.moderato.tempo.xyz',
     UPSTASH_REDIS_REST_TOKEN: 'token',
     UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
     ...overrides,

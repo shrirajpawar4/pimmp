@@ -181,12 +181,8 @@ describe('validateOriginUrl SSRF protection', () => {
 })
 
 describe('GET /.well-known/payment', () => {
-  it('advertises usdc-base and tempo-usd while keeping legacy fields', async () => {
-    const response = await app.request(
-      'https://pimpp.dev/.well-known/payment',
-      {},
-      createEnv({ TEMPO_CHAIN_ID: '42431', TEMPO_RPC_URL: 'https://rpc.moderato.tempo.xyz' }),
-    )
+  it('advertises only usdc-base while keeping legacy fields', async () => {
+    const response = await app.request('https://pimpp.dev/.well-known/payment', {}, createEnv())
     const body = (await response.json()) as Record<string, unknown> & {
       methods: Array<Record<string, unknown>>
     }
@@ -194,18 +190,8 @@ describe('GET /.well-known/payment', () => {
     assert.equal(body.intent, 'charge')
     assert.equal(body.network, 'base')
     assert.ok(body.token)
-    assert.deepEqual(
-      body.methods.map((m) => m.method),
-      ['usdc-base', 'tempo-usd'],
-    )
-    assert.equal(body.methods[0].chainId, 8453)
-    assert.equal(body.methods[1].chainId, 42431)
-  })
-
-  it('omits tempo-usd when TEMPO_RPC_URL is not configured', async () => {
-    const response = await app.request('https://pimpp.dev/.well-known/payment', {}, createEnv())
-    const body = (await response.json()) as { methods: Array<{ method: string }> }
     assert.deepEqual(body.methods.map((m) => m.method), ['usdc-base'])
+    assert.equal(body.methods[0].chainId, 8453)
   })
 })
 

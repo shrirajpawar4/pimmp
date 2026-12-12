@@ -77,3 +77,5 @@ New: `test/delivery.test.ts`, `test/payment-security.test.ts`, `test/registratio
 3. Add Cloudflare WAF rate-limiting rules for `/register` and `/p/*`.
 4. Deploy gateway, then landing site; submit sitemap in Search Console; update GitHub repo description, website and topics.
 5. Optionally `git rm --cached tsconfig.app.tsbuildinfo` in the landing repo.
+
+Note, 2026-12-12: tempo-usd removed (no endpoints used it). Remaining Tempo references above are historical.

@@ -3,7 +3,7 @@ export type EncryptedValue = {
   iv: string
 }
 
-export type PaymentMethodId = 'tempo-usd' | 'usdc-base'
+export type PaymentMethodId = 'usdc-base'
 
 export type PaymentCharge = {
   amount: string
@@ -22,16 +22,7 @@ export type UsdcBasePaymentConfig = {
   token: string
 }
 
-export type TempoUsdPaymentConfig = {
-  method: 'tempo-usd'
-  recipient: string
-  currency: 'usd'
-  network: 'tempo'
-  chainId: 4217 | 42431
-  token: string
-}
-
-export type EndpointPaymentConfig = TempoUsdPaymentConfig | UsdcBasePaymentConfig
+export type EndpointPaymentConfig = UsdcBasePaymentConfig
 
 export type EndpointOwner = {
   type: 'wallet'
@@ -39,21 +30,13 @@ export type EndpointOwner = {
   address: string
 }
 
-export type RegisterEndpointPaymentInput =
-  | {
-      method: 'usdc-base'
-      recipient: string
-      chainId?: 8453
-      network?: 'base'
-      token?: string
-    }
-  | {
-      method: 'tempo-usd'
-      recipient: string
-      chainId?: 4217 | 42431
-      network?: 'tempo'
-      token: string
-    }
+export type RegisterEndpointPaymentInput = {
+  method: 'usdc-base'
+  recipient: string
+  chainId?: 8453
+  network?: 'base'
+  token?: string
+}
 
 export type StoredEndpoint = {
   createdAt: number
@@ -168,8 +151,6 @@ export type Bindings = {
   PIMP_SERVICE_NAME?: string
   PIMP_SPENT_TTL_SECONDS?: string
   PIMP_UPSTREAM_TIMEOUT_MS?: string
-  TEMPO_CHAIN_ID?: string
-  TEMPO_RPC_URL?: string
   UPSTASH_REDIS_REST_TOKEN: string
   UPSTASH_REDIS_REST_URL: string
   USDC_BASE_REFERENCE_MODE?: string

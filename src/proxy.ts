@@ -61,6 +61,10 @@ export async function handleProxyRequest(
   suffix: string,
   waitUntil?: (promise: Promise<unknown>) => void,
 ) {
+  if ((endpoint.payment as { method: string }).method !== 'usdc-base') {
+    return jsonResponse({ error: 'payment method no longer supported' }, 410)
+  }
+
   const url = new URL(request.url)
   const routePath = normalizeRoutePath(suffix || '/')
   const matchedRoute = matchRoutePrice(endpoint, routePath)

@@ -4,7 +4,6 @@ import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 import { getAddress } from 'viem'
 
 import { resolvePaymentVerification, validateAndConsumePayment } from '../src/payment.js'
-import { createTempoUsdPayment } from '../src/payments/tempo-usd.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { getPaymentAdapter, usdcBaseAdapter } from '../src/payments/index.js'
 import { createWalletOwner } from '../src/registry.js'
@@ -118,20 +117,6 @@ describe('resolvePaymentVerification', () => {
     })
 
     assert.equal(result.ok, true)
-  })
-
-  it('accepts the current tempo-usd challenge snapshot', () => {
-    const endpoint = createTempoEndpoint()
-    const result = resolvePaymentVerification({
-      challenge: createChallenge(endpoint),
-      endpoint,
-      now: 1_000,
-    })
-
-    assert.equal(result.ok, true)
-    if (!result.ok) return
-    assert.equal(result.chargeRequest.currency, 'usd')
-    assert.equal(result.chargeRequest.methodDetails.referenceStrategy, 'challenge-id-keccak256')
   })
 })
 
@@ -329,30 +314,6 @@ function createFreshChallenge(endpoint: PimpEndpoint) {
   return createChallenge(endpoint, {
     expiresAt: Date.now() + 60_000,
   })
-}
-
-function createTempoEndpoint(overrides: Partial<PimpEndpoint> = {}): PimpEndpoint {
-  const recipient = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
-  const token = getAddress('0x1111111111111111111111111111111111111111')
-  const payment = createTempoUsdPayment({
-    chainId: 42431,
-    recipient,
-    token,
-  })
-  return {
-    callCount: 0,
-    createdAt: 1,
-    id: 'endpoint-1',
-    originUrl: 'https://api.example.com',
-    owner: createWalletOwner(payment),
-    payment,
-    routePricesAtomic: {
-      '/search': '10000',
-    },
-    upstreamHeaders: {},
-    upstreamQuery: {},
-    ...overrides,
-  }
 }
 
 function createEnv(overrides: Partial<Bindings> = {}): Bindings {

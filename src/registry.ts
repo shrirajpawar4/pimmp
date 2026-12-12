@@ -4,7 +4,6 @@ import { z } from 'zod'
 
 import { parseOptionalIntegerInRange } from './config.js'
 import { decryptMap, encryptMap } from './crypto.js'
-import { normalizeTempoUsdPaymentInput } from './payments/tempo-usd.js'
 import { createDefaultUsdcBasePayment } from './payments/usdc-base.js'
 import { normalizeUsdcBasePaymentInput } from './payments/usdc-base.js'
 import type {
@@ -72,13 +71,6 @@ export const registerEndpointInputSchema = z.object({
         network: z.string().optional(),
         token: z.string().optional(),
       }),
-      z.object({
-        method: z.literal('tempo-usd'),
-        recipient: z.string(),
-        chainId: z.number().optional(),
-        network: z.string().optional(),
-        token: z.string(),
-      }),
     ])
     .optional(),
   priceUsdc: z.string().optional(),
@@ -93,6 +85,14 @@ export const registerEndpointInputSchema = z.object({
 })
 
 export function parseRegisterEndpointInput(value: unknown): RegisterEndpointInput {
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as { payment?: unknown }).payment === 'object' &&
+    (value as { payment: { method?: unknown } | null }).payment?.method === 'tempo-usd'
+  ) {
+    throw new Error('payment method tempo-usd is no longer supported; use usdc-base')
+  }
   const parsed = registerEndpointInputSchema.safeParse(value)
   if (!parsed.success) {
     const issue = parsed.error.issues[0]
@@ -176,10 +176,6 @@ function normalizeEndpointPayment(
       throw new Error('destinationWallet is required')
     }
     return createDefaultUsdcBasePayment(validateDestinationWallet(input.destinationWallet))
-  }
-
-  if (input.payment.method === 'tempo-usd') {
-    return normalizeTempoUsdPaymentInput(env, input.payment)
   }
 
   return normalizeUsdcBasePaymentInput(input.payment)

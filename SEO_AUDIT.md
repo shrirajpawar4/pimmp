@@ -41,7 +41,7 @@ Note on the implementation plan: it was written when `www.pimpp.dev` was the pri
 | `/docs` | PIMPP Docs \| HTTP 402 payments for APIs | index |
 | `/docs/how-it-works` | How PIMPP works \| HTTP 402 payment lifecycle | lifecycle, consumed vs released |
 | `/docs/integrate` | Integrate PIMPP \| Register a paid API endpoint | register, call, error table |
-| `/docs/payment-methods` | PIMPP payment methods \| USDC on Base and Tempo | verification rules, supported vs not |
+| `/docs/payment-methods` | PIMPP payment methods \| USDC on Base | verification rules, supported vs not |
 
 ## Content strategy and gaps
 
@@ -52,7 +52,7 @@ The brief with target queries was not available to this pass; the mapping below 
 | http 402 payment required api / pay per request api | `/docs/how-it-works` | built |
 | paid api for ai agents / machine payments | `/`, `/docs` | built |
 | monetize an api with usdc / per-request api pricing | `/docs/integrate` | built |
-| usdc on base api payments, tempo stablecoin payments | `/docs/payment-methods` | built |
+| usdc on base api payments | `/docs/payment-methods` | built |
 | What is MPP (machine payments protocol) | none | recommended, not built |
 | x402 vs MPP comparison | none | recommended, not built: only publish with verifiable, cited facts about both protocols |
 | Per-service guides (OpenAI, Exa, ...) | none | future work; depends on the live registry |
@@ -67,9 +67,9 @@ The home page links to the docs from Header and Footer; docs pages link to each 
 
 ## GitHub repository metadata (manual, not changed)
 
-- Description: "Transparent MPP payment proxy for HTTP APIs using USDC on Base and Tempo stablecoins."
+- Description: "Transparent MPP payment proxy for HTTP APIs using USDC on Base stablecoins."
 - Website: `https://pimpp.dev`
-- Topics: `mpp`, `http-402`, `machine-payments`, `usdc`, `base`, `tempo`, `ai-agents`, `cloudflare-workers`, `api-monetization`
+- Topics: `mpp`, `http-402`, `machine-payments`, `usdc`, `base`, `ai-agents`, `cloudflare-workers`, `api-monetization`
 
 ## Manual actions
 
@@ -78,3 +78,5 @@ The home page links to the docs from Header and Footer; docs pages link to each 
 - Run Lighthouse on the deployed site and record real numbers.
 - Update the GitHub repository description, website and topics.
 - Optionally `git rm --cached tsconfig.app.tsbuildinfo`.
+
+Note, 2026-12-12: tempo-usd removed (no endpoints used it).
