@@ -1,5 +1,6 @@
 import { nanoid } from 'nanoid'
 import { getAddress, isAddress, parseUnits } from 'viem'
+import { z } from 'zod'
 
 import { parseOptionalIntegerInRange } from './config.js'
 import { decryptMap, encryptMap } from './crypto.js'
@@ -22,18 +23,96 @@ const MIN_PRICE_ATOMIC = 1_000n
 const MAX_PRICE_ATOMIC = 100_000_000n
 const DEFAULT_ENDPOINT_ID_LENGTH = 10
 const DEFAULT_ROUTE_PATH = '/'
-const DISALLOWED_HOSTS = new Set([
-  'localhost',
-  'metadata.google.internal',
-  '169.254.169.254',
-])
+const SELF_HOSTS = ['pimpp.dev', 'www.pimpp.dev']
+const BLOCKED_HOST_NAMES = new Set(['localhost', 'metadata.google.internal'])
+const BLOCKED_HOST_SUFFIXES = [
+  '.localhost',
+  '.local',
+  '.internal',
+  '.home.arpa',
+  '.localdomain',
+  // wildcard DNS services that resolve to arbitrary (often private) addresses
+  'nip.io',
+  'sslip.io',
+  'localtest.me',
+  'lvh.me',
+]
+export const MAX_ROUTE_PRICES = 100
+export const MAX_ROUTE_PATH_LENGTH = 512
+export const MAX_REGISTER_BODY_BYTES = 64 * 1024
+const MAX_UPSTREAM_HEADERS = 20
+const MAX_UPSTREAM_HEADER_VALUE_BYTES = 8 * 1024
+const MAX_UPSTREAM_QUERY_ENTRIES = 20
+const MAX_UPSTREAM_QUERY_BYTES = 2 * 1024
+const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+export const HOP_BY_HOP_HEADERS = [
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'proxy-connection',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'upgrade',
+]
+const FORBIDDEN_UPSTREAM_HEADER_NAMES = new Set([...HOP_BY_HOP_HEADERS, 'host', 'content-length'])
+
+export const registerEndpointInputSchema = z.object({
+  authHeader: z.object({ name: z.string(), value: z.string() }).optional(),
+  baseUrl: z.string().optional(),
+  destinationWallet: z.string().optional(),
+  originUrl: z.string().optional(),
+  payment: z
+    .discriminatedUnion('method', [
+      z.object({
+        method: z.literal('usdc-base'),
+        recipient: z.string(),
+        chainId: z.number().optional(),
+        network: z.string().optional(),
+        token: z.string().optional(),
+      }),
+      z.object({
+        method: z.literal('tempo-usd'),
+        recipient: z.string(),
+        chainId: z.number().optional(),
+        network: z.string().optional(),
+        token: z.string(),
+      }),
+    ])
+    .optional(),
+  priceUsdc: z.string().optional(),
+  routePricesUsdc: z
+    .record(z.string().max(MAX_ROUTE_PATH_LENGTH), z.string().max(64))
+    .refine((value) => Object.keys(value).length <= MAX_ROUTE_PRICES, {
+      message: `routePricesUsdc must have at most ${MAX_ROUTE_PRICES} entries`,
+    })
+    .optional(),
+  upstreamHeaders: z.record(z.string(), z.string()).optional(),
+  upstreamQuery: z.record(z.string(), z.string()).optional(),
+})
+
+export function parseRegisterEndpointInput(value: unknown): RegisterEndpointInput {
+  const parsed = registerEndpointInputSchema.safeParse(value)
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0]
+    const path = issue?.path.length ? `${issue.path.join('.')}: ` : ''
+    throw new Error(`invalid request body: ${path}${issue?.message ?? 'invalid'}`)
+  }
+  return parsed.data as RegisterEndpointInput
+}
+
+/** Wraps storage/crypto failures so callers can avoid leaking internals. */
+export class RegistrationInternalError extends Error {}
 
 export async function registerEndpoint(
   env: Bindings,
   origin: string,
   input: RegisterEndpointInput,
 ): Promise<RegisterEndpointResult> {
-  const originUrl = validateOriginUrl(input.baseUrl ?? input.originUrl ?? '')
+  const originUrl = validateOriginUrl(input.baseUrl ?? input.originUrl ?? '', {
+    selfHosts: [safeHostname(origin)],
+  })
   const routePricesAtomic = normalizeRoutePrices(input, env)
   const fallbackPriceAtomic = !routePricesAtomic && input.priceUsdc ? normalizePrice(input.priceUsdc, env) : null
   if (!routePricesAtomic && !fallbackPriceAtomic) {
@@ -41,8 +120,18 @@ export async function registerEndpoint(
   }
   const id = nanoid(getEndpointIdLength(env))
   const upstreamHeaders = normalizeUpstreamHeaders(input)
+  const upstreamQuery = normalizeUpstreamQuery(input)
   const payment = normalizeEndpointPayment(env, input)
   const owner = createWalletOwner(payment)
+
+  let encryptedHeaders: StoredEndpoint['upstreamHeaders']
+  let encryptedQuery: StoredEndpoint['upstreamQuery']
+  try {
+    encryptedHeaders = await encryptMap(upstreamHeaders, env.PIMP_DATA_KEY)
+    encryptedQuery = await encryptMap(upstreamQuery, env.PIMP_DATA_KEY)
+  } catch (error) {
+    throw new RegistrationInternalError(error instanceof Error ? error.message : 'encryption failed')
+  }
 
   const stored: StoredEndpoint = {
     callCount: 0,
@@ -53,11 +142,15 @@ export async function registerEndpoint(
     payment,
     ...(routePricesAtomic ? { routePricesAtomic } : {}),
     ...(fallbackPriceAtomic ? { priceAtomic: fallbackPriceAtomic } : {}),
-    upstreamHeaders: await encryptMap(upstreamHeaders, env.PIMP_DATA_KEY),
-    upstreamQuery: await encryptMap(input.upstreamQuery, env.PIMP_DATA_KEY),
+    upstreamHeaders: encryptedHeaders,
+    upstreamQuery: encryptedQuery,
   }
 
-  await env.ENDPOINTS.put(id, JSON.stringify(stored))
+  try {
+    await env.ENDPOINTS.put(id, JSON.stringify(stored))
+  } catch (error) {
+    throw new RegistrationInternalError(error instanceof Error ? error.message : 'storage failed')
+  }
   const proxiedBaseUrl = new URL(`/p/${id}`, origin).toString()
   const proxiedRoutes = Object.fromEntries(
     Object.keys(routePricesAtomic ?? { [DEFAULT_ROUTE_PATH]: stored.priceAtomic! }).map((path) => [
@@ -107,14 +200,6 @@ export async function getEndpoint(env: Bindings, id: string): Promise<PimpEndpoi
   return hydrateEndpoint(env, stored)
 }
 
-export async function incrementCallCount(env: Bindings, endpoint: PimpEndpoint) {
-  const raw = await env.ENDPOINTS.get(endpoint.id)
-  if (!raw) return
-  const stored = JSON.parse(raw) as LegacyStoredEndpoint | StoredEndpoint
-  stored.callCount += 1
-  await env.ENDPOINTS.put(endpoint.id, JSON.stringify(stored))
-}
-
 export function matchRoutePrice(endpoint: PimpEndpoint, path: string): MatchedRoute | null {
   const normalizedPath = normalizeRoutePath(path)
   if (endpoint.routePricesAtomic && Object.keys(endpoint.routePricesAtomic).length > 0) {
@@ -132,7 +217,7 @@ export function matchRoutePrice(endpoint: PimpEndpoint, path: string): MatchedRo
   }
 }
 
-export function validateOriginUrl(value: string) {
+export function validateOriginUrl(value: string, options: { selfHosts?: string[] } = {}) {
   let url: URL
   try {
     url = new URL(value)
@@ -142,11 +227,16 @@ export function validateOriginUrl(value: string) {
   if (url.protocol !== 'http:' && url.protocol !== 'https:') {
     throw new Error('originUrl must use http or https')
   }
-  if (DISALLOWED_HOSTS.has(url.hostname.toLowerCase())) {
+  if (url.username || url.password) {
+    throw new Error('originUrl must not include credentials')
+  }
+  const hostname = url.hostname.toLowerCase().replace(/\.$/, '')
+  if (isBlockedHost(hostname)) {
     throw new Error('originUrl host is not allowed')
   }
-  if (isPrivateHost(url.hostname)) {
-    throw new Error('originUrl host is not allowed')
+  const selfHosts = new Set([...SELF_HOSTS, ...(options.selfHosts ?? [])].map((h) => h.toLowerCase()))
+  if (selfHosts.has(hostname)) {
+    throw new Error('originUrl must not point back at this gateway')
   }
   return url
 }
@@ -171,6 +261,9 @@ export function normalizePrice(
 export function normalizeRoutePath(value: string) {
   if (!value) {
     throw new Error('route path must not be empty')
+  }
+  if (value.length > MAX_ROUTE_PATH_LENGTH) {
+    throw new Error(`route path must be at most ${MAX_ROUTE_PATH_LENGTH} characters`)
   }
   if (value.includes('?') || value.includes('#')) {
     throw new Error('route path must not include query strings or fragments')
@@ -228,6 +321,9 @@ function normalizeRoutePrices(
   env: Pick<Bindings, 'PIMP_MAX_PRICE_USDC' | 'PIMP_MIN_PRICE_USDC'>,
 ) {
   if (input.routePricesUsdc && Object.keys(input.routePricesUsdc).length > 0) {
+    if (Object.keys(input.routePricesUsdc).length > MAX_ROUTE_PRICES) {
+      throw new Error(`routePricesUsdc must have at most ${MAX_ROUTE_PRICES} entries`)
+    }
     const normalizedEntries = Object.entries(input.routePricesUsdc).map(([path, priceUsdc]) => [
       normalizeRoutePath(path),
       normalizePrice(priceUsdc, env),
@@ -238,7 +334,7 @@ function normalizeRoutePrices(
 }
 
 function normalizeUpstreamHeaders(input: RegisterEndpointInput) {
-  const headers = { ...(input.upstreamHeaders ?? {}) }
+  const headers: Record<string, string> = { ...(input.upstreamHeaders ?? {}) }
   if (input.authHeader) {
     const name = input.authHeader.name.trim()
     const value = input.authHeader.value.trim()
@@ -247,7 +343,60 @@ function normalizeUpstreamHeaders(input: RegisterEndpointInput) {
     }
     headers[name] = value
   }
+  validateUpstreamHeaders(headers)
   return headers
+}
+
+export function validateUpstreamHeaders(headers: Record<string, unknown>) {
+  const entries = Object.entries(headers)
+  if (entries.length > MAX_UPSTREAM_HEADERS) {
+    throw new Error(`at most ${MAX_UPSTREAM_HEADERS} upstream headers are allowed`)
+  }
+  const seen = new Set<string>()
+  for (const [name, value] of entries) {
+    if (!HEADER_NAME_PATTERN.test(name)) {
+      throw new Error(`invalid upstream header name: ${name.slice(0, 64)}`)
+    }
+    const lower = name.toLowerCase()
+    if (FORBIDDEN_UPSTREAM_HEADER_NAMES.has(lower)) {
+      throw new Error(`upstream header not allowed: ${lower}`)
+    }
+    if (seen.has(lower)) {
+      throw new Error(`duplicate upstream header: ${lower}`)
+    }
+    seen.add(lower)
+    if (typeof value !== 'string' || /[\r\n\0]/.test(value)) {
+      throw new Error(`invalid upstream header value for ${lower}`)
+    }
+    if (new TextEncoder().encode(value).length > MAX_UPSTREAM_HEADER_VALUE_BYTES) {
+      throw new Error(`upstream header value too large: ${lower}`)
+    }
+  }
+}
+
+function normalizeUpstreamQuery(input: RegisterEndpointInput) {
+  const query = input.upstreamQuery
+  if (query === undefined) return undefined
+  if (typeof query !== 'object' || query === null || Array.isArray(query)) {
+    throw new Error('upstreamQuery must be an object of strings')
+  }
+  const entries = Object.entries(query)
+  if (entries.length > MAX_UPSTREAM_QUERY_ENTRIES) {
+    throw new Error(`at most ${MAX_UPSTREAM_QUERY_ENTRIES} upstream query entries are allowed`)
+  }
+  const encoder = new TextEncoder()
+  for (const [key, value] of entries) {
+    if (typeof value !== 'string') {
+      throw new Error('upstreamQuery values must be strings')
+    }
+    if (
+      encoder.encode(key).length > MAX_UPSTREAM_QUERY_BYTES ||
+      encoder.encode(value).length > MAX_UPSTREAM_QUERY_BYTES
+    ) {
+      throw new Error('upstreamQuery keys and values must be at most 2 KiB')
+    }
+  }
+  return query
 }
 
 function buildProxiedRouteUrl(proxiedBaseUrl: string, path: string) {
@@ -255,15 +404,39 @@ function buildProxiedRouteUrl(proxiedBaseUrl: string, path: string) {
   return `${proxiedBaseUrl}${path}`
 }
 
-function isPrivateHost(hostname: string) {
-  if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
-    const octets = hostname.split('.').map(Number)
-    if (octets[0] === 127 || octets[0] === 10) return true
-    if (octets[0] === 169 && octets[1] === 254) return true
-    if (octets[0] === 192 && octets[1] === 168) return true
-    if (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) return true
+function safeHostname(value: string) {
+  try {
+    return new URL(value).hostname
+  } catch {
+    return ''
   }
-  return false
+}
+
+function isBlockedHost(hostname: string) {
+  if (!hostname) return true
+  if (BLOCKED_HOST_NAMES.has(hostname)) return true
+  // Any IPv6 literal (incl. IPv4-mapped and NAT64 forms) is rejected outright.
+  if (hostname.startsWith('[') || hostname.includes(':')) return true
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(hostname)) {
+    return isBlockedIPv4(hostname.split('.').map(Number))
+  }
+  // Single-label hosts resolve via internal search domains.
+  if (!hostname.includes('.')) return true
+  return BLOCKED_HOST_SUFFIXES.some((suffix) => {
+    const bare = suffix.startsWith('.') ? suffix.slice(1) : suffix
+    return hostname === bare || hostname.endsWith(suffix.startsWith('.') ? suffix : `.${suffix}`)
+  })
+}
+
+function isBlockedIPv4([a, b, c]: number[]) {
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
+  if (a === 169 && b === 254) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 0 && c === 0) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  return a >= 224
 }
 
 function getPriceBoundsAtomic(

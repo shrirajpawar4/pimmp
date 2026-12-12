@@ -17,6 +17,15 @@ export type TempoUsdServerOptions = {
   verifyTransfer?: VerifyTransferFn
 }
 
+type TempoRpcClient = {
+  getBlock(parameters: { blockNumber: bigint }): Promise<{ timestamp: bigint }>
+  getTransactionReceipt(parameters: { hash: `0x${string}` }): Promise<{
+    blockNumber: bigint
+    logs: Parameters<typeof receiptMatchesTransferWithReference>[0]['logs']
+    status: 'success' | 'reverted'
+  }>
+}
+
 export function tempoUsd(parameters: TempoUsdServerOptions = {}) {
   return Method.toServer(tempoUsdMethod, {
     async verify({ credential, request }) {
@@ -45,26 +54,40 @@ export function tempoUsd(parameters: TempoUsdServerOptions = {}) {
   })
 }
 
-export async function verifyTransferWithRpc(parameters: {
-  challengeId: string
-  request: TempoUsdRequest
-  rpcUrl?: string
-  txid: string
-}): Promise<VerifyTransferResult> {
+export async function verifyTransferWithRpc(
+  parameters: {
+    challengeId: string
+    /** Unix seconds. Transfers mined in a block older than this are rejected. */
+    notBefore?: number
+    request: TempoUsdRequest
+    rpcUrl?: string
+    txid: string
+  },
+  internals: { client?: TempoRpcClient } = {},
+): Promise<VerifyTransferResult> {
   const { challengeId, rpcUrl, txid } = parameters
   const request = tempoUsdRequestSchema.parse(parameters.request)
-  if (!rpcUrl) {
+  if (!rpcUrl && !internals.client) {
     throw new Error('rpcUrl is required when verifyTransfer is not provided')
   }
 
-  const client = createPublicClient({
-    chain: getTempoChain(request.methodDetails.chainId),
-    transport: http(rpcUrl),
-  })
+  const client: TempoRpcClient =
+    internals.client ??
+    createPublicClient({
+      chain: getTempoChain(request.methodDetails.chainId),
+      transport: http(rpcUrl),
+    })
 
   const receipt = await client.getTransactionReceipt({ hash: txid as `0x${string}` })
   if (receipt.status !== 'success') {
     return { txid, valid: false }
+  }
+
+  if (parameters.notBefore !== undefined) {
+    const block = await client.getBlock({ blockNumber: receipt.blockNumber })
+    if (block.timestamp < BigInt(parameters.notBefore)) {
+      return { txid, valid: false }
+    }
   }
 
   const expectedMemo = deriveChallengeReference(challengeId)

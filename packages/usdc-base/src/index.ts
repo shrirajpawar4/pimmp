@@ -1,11 +1,13 @@
 export {
   amountDecimal,
   buildTransferData,
+  deriveCalldataReference,
   didFromAddress,
   receiptMatchesTransfer,
   USDC_BASE_ADDRESS,
   USDC_BASE_CHAIN_ID,
   USDC_DECIMALS,
+  USDC_REFERENCE_STRATEGY,
   usdcBaseCredentialPayloadSchema,
   usdcBaseMethod,
   usdcBaseMethodName,

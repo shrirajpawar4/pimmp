@@ -77,3 +77,10 @@ console.log(await response.text())
 - Let `mppx` and the configured wallet method handle payment automatically.
 - Preserve upstream request headers and body on retries.
 - Use the gateway registry endpoints as the source of truth for available services.
+
+## Paid `/p/<id>` endpoints (registered via PIMPP)
+
+For endpoints registered on PIMPP itself (not the `/g/` passthrough), PIMPP charges per request. Delivery is separate from settlement:
+
+- Upstream 5xx, 429, network errors and timeouts release the payment: the response has `x-pimpp-payment-status: released` and no `Payment-Receipt`. Resend the same credential before the challenge expires to retry without paying again.
+- Any other upstream status (including 4xx) consumes the payment and returns a `Payment-Receipt` with `x-pimpp-payment-status: consumed`.

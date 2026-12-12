@@ -81,9 +81,10 @@ export const tempoUsdAdapter: PaymentMethodAdapter = {
     )
   },
   async verifyTransfer(parameters) {
-    const { challengeId, env, request, txid } = parameters
+    const { challengeId, env, notBefore, request, txid } = parameters
     return verifyTransferWithRpc({
       challengeId,
+      notBefore,
       request: tempoUsdRequestSchema.parse(request),
       rpcUrl: env.TEMPO_RPC_URL,
       txid,

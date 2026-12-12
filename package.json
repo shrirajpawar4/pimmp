@@ -2,16 +2,27 @@
   "name": "pimpp",
   "private": true,
   "version": "0.1.0",
-  "description": "Transparent MPP payment proxy for HTTP APIs using USDC on Base.",
+  "description": "Transparent MPP payment proxy for HTTP APIs using USDC on Base and Tempo stablecoins.",
   "license": "MIT",
+  "keywords": [
+    "mpp",
+    "http-402",
+    "machine-payments",
+    "usdc",
+    "base",
+    "tempo",
+    "ai-agents",
+    "cloudflare-workers",
+    "api-monetization"
+  ],
   "type": "module",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/shrirajpawar4/pimpp.git"
+    "url": "git+https://github.com/shrirajpawar4/pimmp.git"
   },
-  "homepage": "https://github.com/shrirajpawar4/pimpp",
+  "homepage": "https://www.pimpp.dev",
   "bugs": {
-    "url": "https://github.com/shrirajpawar4/pimpp/issues"
+    "url": "https://github.com/shrirajpawar4/pimmp/issues"
   },
   "packageManager": "npm@10.9.2",
   "workspaces": [
@@ -26,7 +37,6 @@
     "test": "tsx --test test/**/*.test.ts packages/usdc-base/test/**/*.test.ts packages/tempo-usd/test/**/*.test.ts"
   },
   "dependencies": {
-    "@hono/node-server": "^1.19.12",
     "@upstash/redis": "^1.35.3",
     "hono": "^4.8.3",
     "mppx": "^0.4.8",
@@ -36,6 +46,7 @@
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20260331.0",
+    "@hono/node-server": "^1.19.12",
     "@types/node": "^24.3.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.2",

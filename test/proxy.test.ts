@@ -214,11 +214,13 @@ describe('createChallengeState', () => {
         },
         endpoint,
         expiresAt: 1_000,
+        issuedAt: 500,
         routePath: '/search',
       }),
       {
         endpointId: 'endpoint-1',
         expiresAt: 1_000,
+        issuedAt: 500,
         routePath: '/search',
         paymentMethod: 'usdc-base',
         chargeRequest: {
