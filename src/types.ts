@@ -124,6 +124,8 @@ export type MatchedRoute = {
 export type ChallengeState = {
   endpointId: string
   expiresAt: number
+  /** Issuance time in ms. Absent on challenge states written before payment binding. */
+  issuedAt?: number
   routePath: string
   paymentMethod: PaymentMethodId
   chargeRequest: PaymentCharge
@@ -153,20 +155,24 @@ export type Bindings = {
   GATEWAY_CACHE_TTL_SECONDS?: string
   MPP_REGISTRY_URL?: string
   PIMP_DATA_KEY: string
+  PIMP_CHALLENGE_RATE_LIMIT_PER_MIN?: string
   PIMP_CHALLENGE_TTL_SECONDS?: string
-  PIMP_DESTINATION_WALLET: string
+  PIMP_DESTINATION_WALLET?: string
   PIMP_ENDPOINT_ID_LENGTH?: string
   PIMP_MAX_PRICE_USDC?: string
   PIMP_MIN_PRICE_USDC?: string
   PIMP_REGISTER_INSTRUCTIONS?: string
+  PIMP_REGISTER_RATE_LIMIT_PER_MIN?: string
   PIMP_SECRET: string
   PIMP_SERVICE_DESCRIPTION?: string
   PIMP_SERVICE_NAME?: string
   PIMP_SPENT_TTL_SECONDS?: string
+  PIMP_UPSTREAM_TIMEOUT_MS?: string
   TEMPO_CHAIN_ID?: string
   TEMPO_RPC_URL?: string
   UPSTASH_REDIS_REST_TOKEN: string
   UPSTASH_REDIS_REST_URL: string
+  USDC_BASE_REFERENCE_MODE?: string
   USDC_CONFIRMATION_BLOCKS?: string
   USDC_CONFIRMATION_POLL_ATTEMPTS?: string
   USDC_CONFIRMATION_POLL_INTERVAL_MS?: string

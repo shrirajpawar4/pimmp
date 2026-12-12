@@ -3,8 +3,11 @@ import { describe, it } from 'node:test'
 import { Challenge, Credential, Receipt } from 'mppx'
 
 import {
+  buildTransferData,
+  deriveCalldataReference,
   receiptMatchesTransfer,
   USDC_BASE_ADDRESS,
+  USDC_REFERENCE_STRATEGY,
   usdcBase,
   usdcBaseClient,
   usdcBaseMethod,
@@ -183,6 +186,151 @@ describe('verifyTransferWithRpc confirmations', () => {
   })
 })
 
+describe('verifyTransferWithRpc rejections', () => {
+  const run = (client: ReturnType<typeof createRpcClient>, extra: Record<string, unknown> = {}) =>
+    verifyTransferWithRpcForTest({
+      challengeId: 'challenge-1',
+      client,
+      delay: async () => {},
+      request: createRequest(),
+      txid: createTxid(9n),
+      ...extra,
+    })
+
+  it('rejects a reverted transaction', async () => {
+    const client = createRpcClient([100n, 101n], { status: 'reverted' })
+    assert.equal((await run(client)).valid, false)
+  })
+
+  it('rejects a transfer with insufficient confirmations', async () => {
+    const client = createRpcClient([100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n, 100n])
+    assert.equal((await run(client, { confirmationPollAttempts: 2, confirmationBlocks: 5 })).valid, false)
+  })
+
+  it('rejects a log emitted by a non-USDC token contract', async () => {
+    const client = createRpcClient([100n, 101n], {
+      log: { ...createTransferLog(), address: '0x0000000000000000000000000000000000000001' },
+    })
+    assert.equal((await run(client)).valid, false)
+  })
+
+  it('rejects the wrong recipient', async () => {
+    const client = createRpcClient([100n, 101n])
+    const result = await run(client, {
+      request: { ...createRequest(), recipient: '0x1111111111111111111111111111111111111111' },
+    })
+    assert.equal(result.valid, false)
+  })
+
+  it('rejects amounts that are less or more than the request', async () => {
+    assert.equal(
+      (await run(createRpcClient([100n, 101n]), { request: { ...createRequest(), amount: '1000001' } })).valid,
+      false,
+    )
+    assert.equal(
+      (await run(createRpcClient([100n, 101n]), { request: { ...createRequest(), amount: '999999' } })).valid,
+      false,
+    )
+  })
+
+  it('rejects an unsupported chainId', async () => {
+    const request = createRequest()
+    await assert.rejects(
+      () => run(createRpcClient([100n, 101n]), { request: { ...request, methodDetails: { ...request.methodDetails, chainId: 1 } } }),
+      /unsupported chainId/,
+    )
+  })
+})
+
+describe('verifyTransferWithRpc notBefore', () => {
+  it('rejects a transfer mined before the challenge was issued', async () => {
+    const client = createRpcClient([100n, 101n], { blockTimestamp: 1_000n })
+    const result = await verifyTransferWithRpcForTest({
+      challengeId: 'challenge-1',
+      client,
+      delay: async () => {},
+      notBefore: 1_001,
+      request: createRequest(),
+      txid: createTxid(10n),
+    })
+    assert.equal(result.valid, false)
+  })
+
+  it('accepts a transfer mined at or after notBefore', async () => {
+    const client = createRpcClient([100n, 101n], { blockTimestamp: 1_001n })
+    const result = await verifyTransferWithRpcForTest({
+      challengeId: 'challenge-1',
+      client,
+      delay: async () => {},
+      notBefore: 1_001,
+      request: createRequest(),
+      txid: createTxid(10n),
+    })
+    assert.equal(result.valid, true)
+  })
+})
+
+describe('usdc-base calldata reference (strict mode)', () => {
+  const strictRequest = () => {
+    const request = createRequest()
+    return {
+      ...request,
+      methodDetails: { ...request.methodDetails, referenceStrategy: USDC_REFERENCE_STRATEGY as typeof USDC_REFERENCE_STRATEGY },
+    }
+  }
+  const verify = (client: ReturnType<typeof createRpcClient>) =>
+    verifyTransferWithRpcForTest({
+      challengeId: 'challenge-1',
+      client,
+      delay: async () => {},
+      request: strictRequest(),
+      txid: createTxid(11n),
+    })
+  const goodInput = () =>
+    buildTransferData(
+      '0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00',
+      '1000000',
+      deriveCalldataReference('challenge-1'),
+    )
+
+  it('accepts a transfer whose calldata carries the challenge reference', async () => {
+    const client = createRpcClient([100n, 101n], { transaction: { input: goodInput(), to: USDC_BASE_ADDRESS } })
+    assert.equal((await verify(client)).valid, true)
+  })
+
+  it('rejects a missing suffix', async () => {
+    const input = buildTransferData('0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00', '1000000')
+    const client = createRpcClient([100n, 101n], { transaction: { input, to: USDC_BASE_ADDRESS } })
+    assert.equal((await verify(client)).valid, false)
+  })
+
+  it('rejects a mismatched suffix', async () => {
+    const input = buildTransferData(
+      '0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00',
+      '1000000',
+      deriveCalldataReference('another-challenge'),
+    )
+    const client = createRpcClient([100n, 101n], { transaction: { input, to: USDC_BASE_ADDRESS } })
+    assert.equal((await verify(client)).valid, false)
+  })
+
+  it('rejects a transaction not sent directly to the USDC contract', async () => {
+    const client = createRpcClient([100n, 101n], {
+      transaction: { input: goodInput(), to: '0x0000000000000000000000000000000000000001' },
+    })
+    assert.equal((await verify(client)).valid, false)
+  })
+
+  it('client appends the reference suffix to the transfer calldata', () => {
+    const reference = deriveCalldataReference('challenge-1')
+    const data = buildTransferData('0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00', '1000000', reference)
+    assert.equal(data.endsWith(reference.slice(2)), true)
+    assert.equal(data.length, 2 + (4 + 32 + 32 + 32) * 2)
+    const plain = buildTransferData('0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00', '1000000')
+    assert.equal(data.startsWith(plain), true)
+  })
+})
+
 function createRequest() {
   return {
     amount: '1000000',
@@ -196,9 +344,23 @@ function createRequest() {
   }
 }
 
-function createRpcClient(blocks: bigint[]) {
+function createRpcClient(
+  blocks: bigint[],
+  options: {
+    blockTimestamp?: bigint
+    log?: ReturnType<typeof createTransferLog>
+    status?: 'reverted' | 'success'
+    transaction?: { input: `0x${string}`; to: string }
+  } = {},
+) {
   const client = {
     getBlockNumberCalls: 0,
+    async getBlock() {
+      return { timestamp: options.blockTimestamp ?? 2_000_000_000n }
+    },
+    async getTransaction() {
+      return options.transaction ?? { input: '0x' as const, to: USDC_BASE_ADDRESS }
+    },
     async getBlockNumber() {
       client.getBlockNumberCalls += 1
       return blocks.shift() ?? 100n
@@ -206,8 +368,8 @@ function createRpcClient(blocks: bigint[]) {
     async getTransactionReceipt() {
       return {
         blockNumber: 100n,
-        logs: [createTransferLog()],
-        status: 'success' as const,
+        logs: [options.log ?? createTransferLog()],
+        status: options.status ?? ('success' as const),
       }
     },
   }

@@ -1,11 +1,21 @@
 import { Method, z } from 'mppx'
-import { decodeEventLog, encodeFunctionData, erc20Abi, formatUnits, getAddress, isAddressEqual } from 'viem'
+import {
+  decodeEventLog,
+  encodeFunctionData,
+  erc20Abi,
+  formatUnits,
+  getAddress,
+  isAddressEqual,
+  keccak256,
+  stringToHex,
+} from 'viem'
 import { base } from 'viem/chains'
 
 export const USDC_BASE_ADDRESS = getAddress('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
 export const USDC_DECIMALS = 6
 export const USDC_BASE_CHAIN_ID = base.id
 export const usdcBaseMethodName = 'usdc-base'
+export const USDC_REFERENCE_STRATEGY = 'calldata-suffix-keccak256'
 
 export const usdcBaseRequestSchema = z.object({
   amount: z.string(),
@@ -16,11 +26,12 @@ export const usdcBaseRequestSchema = z.object({
     chainId: z.literal(USDC_BASE_CHAIN_ID),
     network: z.literal('base'),
     token: z.literal(USDC_BASE_ADDRESS),
+    referenceStrategy: z.optional(z.literal(USDC_REFERENCE_STRATEGY)),
   }),
 })
 
 export const usdcBaseCredentialPayloadSchema = z.object({
-  txid: z.string(),
+  txid: z.hash(),
 })
 
 export const usdcBaseMethod = Method.from({
@@ -50,12 +61,25 @@ export type VerifyTransferFn = (parameters: {
   txid: string
 }) => Promise<VerifyTransferResult>
 
-export function buildTransferData(to: string, amountAtomic: string): `0x${string}` {
-  return encodeFunctionData({
+export function deriveCalldataReference(challengeId: string): `0x${string}` {
+  return keccak256(stringToHex(challengeId))
+}
+
+/**
+ * Builds ERC-20 `transfer` calldata. When `reference` (32 bytes) is provided it is appended
+ * after the ABI-encoded arguments; the USDC contract ignores trailing calldata.
+ */
+export function buildTransferData(
+  to: string,
+  amountAtomic: string,
+  reference?: `0x${string}`,
+): `0x${string}` {
+  const data = encodeFunctionData({
     abi: erc20Abi,
     functionName: 'transfer',
     args: [getAddress(to), BigInt(amountAtomic)],
   })
+  return reference ? (`${data}${reference.slice(2)}` as `0x${string}`) : data
 }
 
 export function didFromAddress(address: string): string {

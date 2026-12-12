@@ -4,7 +4,9 @@ import { privateKeyToAccount } from 'viem/accounts'
 import { base } from 'viem/chains'
 
 import {
+  USDC_REFERENCE_STRATEGY,
   buildTransferData,
+  deriveCalldataReference,
   didFromAddress,
   type UsdcBaseRequest,
   usdcBaseMethod,
@@ -31,6 +33,7 @@ export function usdcBaseClient(parameters: UsdcBaseClientOptions = {}) {
             request: challenge.request,
           })
         : await createPaymentWithKey({
+            challengeId: challenge.id,
             privateKey: parameters.privateKey,
             request: challenge.request,
             rpcUrl: parameters.rpcUrl,
@@ -50,11 +53,12 @@ export function usdcBaseClient(parameters: UsdcBaseClientOptions = {}) {
 }
 
 export async function createPaymentWithKey(parameters: {
+  challengeId?: string
   privateKey?: `0x${string}`
   request: UsdcBaseRequest
   rpcUrl?: string
 }): Promise<{ source: string; txid: string }> {
-  const { privateKey, request, rpcUrl } = parameters
+  const { challengeId, privateKey, request, rpcUrl } = parameters
   if (!privateKey) {
     throw new Error('privateKey is required when createPayment is not provided')
   }
@@ -69,9 +73,18 @@ export async function createPaymentWithKey(parameters: {
     transport: http(rpcUrl),
   })
 
+  const wantsReference = request.methodDetails.referenceStrategy === USDC_REFERENCE_STRATEGY
+  if (wantsReference && !challengeId) {
+    throw new Error('challengeId is required when the challenge requests a payment reference')
+  }
+
   const txid = await client.sendTransaction({
     account,
-    data: buildTransferData(request.recipient, request.amount),
+    data: buildTransferData(
+      request.recipient,
+      request.amount,
+      wantsReference && challengeId ? deriveCalldataReference(challengeId) : undefined,
+    ),
     to: getAddress(request.methodDetails.token),
   })
 

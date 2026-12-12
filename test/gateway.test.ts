@@ -10,6 +10,7 @@ import {
   handleGateway,
 } from '../src/gateway.js'
 import type { Bindings, MppService } from '../src/types.js'
+import { FakeRedis, installFetch } from './helpers/fake-redis.js'
 
 type KvPutOptions = {
   expirationTtl?: number
@@ -318,6 +319,7 @@ describe('index routing', () => {
   })
 
   it('returns payment metadata from the endpoint status route', async () => {
+    installFetch(new FakeRedis())
     const env = createEnv({
       TEMPO_CHAIN_ID: '42431',
       TEMPO_RPC_URL: 'https://rpc.moderato.tempo.xyz',
@@ -364,6 +366,7 @@ describe('index routing', () => {
     assert.equal(statusResponse.status, 200)
     const statusBody = (await statusResponse.json()) as {
       callCount: number
+      releasedCount: number
       createdAt: number
       originHost: string
       owner: {
@@ -384,6 +387,7 @@ describe('index routing', () => {
     assert.equal(typeof statusBody.createdAt, 'number')
     assert.deepEqual({ ...statusBody, createdAt: 0 }, {
       callCount: 0,
+      releasedCount: 0,
       createdAt: 0,
       originHost: 'api.example.com',
       owner: {
@@ -406,6 +410,7 @@ describe('index routing', () => {
   })
 
   it('rejects registration without a recipient wallet', async () => {
+    installFetch(new FakeRedis())
     const env = createEnv()
     const response = await app.request(
       'https://pimpp.dev/register',
@@ -429,6 +434,7 @@ describe('index routing', () => {
   })
 
   it('returns configured register instructions', async () => {
+    installFetch(new FakeRedis())
     const env = createEnv({
       PIMP_REGISTER_INSTRUCTIONS: 'Configured payment instructions.',
     })
