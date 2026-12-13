@@ -11,6 +11,7 @@ import {
   registerEndpoint,
 } from './registry.js'
 import { describeQuery, logDivider, logError, logStage, logSuccess, logWarn } from './log.js'
+import { getTempoConfig, isTempoEnabled } from './payments/tempo.js'
 import { handleProxyRequest } from './proxy.js'
 import { checkRateLimit, getCallCounts, getRegisterRateLimit } from './replay.js'
 import { getProxyTemplates } from './templates/index.js'
@@ -38,8 +39,9 @@ app.get('/templates', (c) =>
   }),
 )
 
-app.get('/.well-known/payment', (c) =>
-  c.json({
+app.get('/.well-known/payment', (c) => {
+  const tempoConfig = isTempoEnabled(c.env) ? getTempoConfig(c.env) : null
+  return c.json({
     // Legacy top-level fields (usdc-base) kept for backward compatibility.
     intent: 'charge',
     method: 'usdc-base',
@@ -53,9 +55,21 @@ app.get('/.well-known/payment', (c) =>
         chainId: USDC_BASE_CHAIN_ID,
         token: USDC_BASE_ADDRESS,
       },
+      ...(tempoConfig
+        ? [
+            {
+              intent: 'charge',
+              method: 'tempo',
+              network: tempoConfig.network,
+              chainId: tempoConfig.chainId,
+              currency: tempoConfig.currency,
+              optIn: true,
+            },
+          ]
+        : []),
     ],
-  }),
-)
+  })
+})
 
 app.use('*', async (c, next) => {
   if (c.req.path.startsWith('/gateway/') || c.req.path.startsWith('/g/')) {

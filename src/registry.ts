@@ -70,6 +70,7 @@ export const registerEndpointInputSchema = z.object({
         chainId: z.number().optional(),
         network: z.string().optional(),
         token: z.string().optional(),
+        tempo: z.union([z.literal(true), z.object({ recipient: z.string() })]).optional(),
       }),
     ])
     .optional(),
