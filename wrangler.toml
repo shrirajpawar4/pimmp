@@ -1,6 +1,8 @@
 name = "pimpp"
 main = "src/index.ts"
 compatibility_date = "2026-04-02"
+# mppx >= 0.21 imports node:util (isDeepStrictEqual); the Worker fails to start without this.
+compatibility_flags = ["nodejs_compat"]
 
 [[kv_namespaces]]
 binding = "ENDPOINTS"

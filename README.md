@@ -308,6 +308,8 @@ UPSTASH_REDIS_REST_TOKEN=            # required for challenge and replay state
 PIMP_PRIVATE_KEY=
 ```
 
+The Worker needs the `nodejs_compat` compatibility flag (set in `wrangler.toml`; add it to any local `wrangler.local.toml` too) because mppx imports `node:util`.
+
 `PIMP_SECRET` should be at least 32 bytes (`openssl rand -base64 32`); mppx requires that for the challenge HMAC key. Shorter secrets still work: they are stretched with SHA-256 (challenge ids differ from those issued before the stretch).
 
 Optional Worker configuration and defaults:

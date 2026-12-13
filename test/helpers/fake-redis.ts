@@ -92,7 +92,8 @@ export class FakeRedis {
       }
       case 'lrange': {
         const list = this.lists.get(String(args[0])) ?? []
-        return list.slice(Number(args[1]), Number(args[2]) + 1)
+        const stop = Number(args[2])
+        return list.slice(Number(args[1]), stop === -1 ? undefined : stop + 1)
       }
       default:
         throw new Error(`FakeRedis: unsupported command ${String(name)}`)
