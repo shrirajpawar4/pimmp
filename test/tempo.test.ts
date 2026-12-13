@@ -20,6 +20,7 @@ import {
   createWalletOwner,
   parseRegisterEndpointInput,
   registerEndpoint,
+  updateEndpointTempoOffer,
 } from '../src/registry.js'
 import type { Bindings, ChallengeState, PimpEndpoint } from '../src/types.js'
 import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
@@ -144,6 +145,59 @@ describe('tempo registration', () => {
     assert.deepEqual(await response.json(), {
       error: 'payment method tempo-usd is no longer supported; use usdc-base',
     })
+  })
+})
+
+describe('enable-tempo helper', () => {
+  async function seeded() {
+    const env = createKvEnv()
+    const registered = await registerEndpoint(
+      env,
+      'https://pimpp.dev/register',
+      parseRegisterEndpointInput({
+        baseUrl: 'https://api.example.com/v1',
+        payment: { method: 'usdc-base', recipient: RECIPIENT },
+        routePricesUsdc: { '/search': '0.01' },
+      }),
+    )
+    return { env, id: registered.id }
+  }
+
+  it('is a dry run by default', async () => {
+    const { env, id } = await seeded()
+    const before = env.stored.get(id)
+    const result = await updateEndpointTempoOffer(env.ENDPOINTS, id, { apply: false, recipient: true })
+    assert.deepEqual(result.after, { recipient: RECIPIENT })
+    assert.equal(env.stored.get(id), before)
+  })
+
+  it('writes only payment.tempo when applied and can disable again', async () => {
+    const { env, id } = await seeded()
+    const before = JSON.parse(env.stored.get(id)!)
+    await updateEndpointTempoOffer(env.ENDPOINTS, id, {
+      apply: true,
+      recipient: TEMPO_RECIPIENT,
+    })
+    const enabled = JSON.parse(env.stored.get(id)!)
+    assert.deepEqual(enabled.payment.tempo, { recipient: TEMPO_RECIPIENT })
+    assert.deepEqual({ ...enabled, payment: { ...enabled.payment, tempo: undefined } }, {
+      ...before,
+      payment: { ...before.payment, tempo: undefined },
+    })
+    await updateEndpointTempoOffer(env.ENDPOINTS, id, { apply: true, recipient: null })
+    assert.equal('tempo' in JSON.parse(env.stored.get(id)!).payment, false)
+  })
+
+  it('rejects unknown endpoints and invalid recipients', async () => {
+    const { env, id } = await seeded()
+    await assert.rejects(
+      updateEndpointTempoOffer(env.ENDPOINTS, 'missing', { apply: true, recipient: true }),
+      /not found/,
+    )
+    await assert.rejects(
+      updateEndpointTempoOffer(env.ENDPOINTS, id, { apply: true, recipient: '0xnope' }),
+      /valid EVM address/,
+    )
   })
 })
 

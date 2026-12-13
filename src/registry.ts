@@ -182,6 +182,39 @@ function normalizeEndpointPayment(
   return normalizeUsdcBasePaymentInput(input.payment)
 }
 
+/**
+ * Sets or clears the Tempo offer on a stored endpoint (used by scripts/enable-tempo.ts; the
+ * gateway has no owner-authenticated update API). Touches only `payment.tempo` in the raw KV
+ * record, so encrypted upstream headers and counters are preserved. Writes only when `apply`.
+ */
+export async function updateEndpointTempoOffer(
+  kv: Pick<KVNamespace, 'get' | 'put'>,
+  id: string,
+  options: { apply: boolean; recipient: string | true | null },
+): Promise<{ after: unknown; before: unknown }> {
+  const raw = await kv.get(id)
+  if (!raw) throw new Error(`endpoint ${id} not found`)
+  const stored = JSON.parse(raw) as LegacyStoredEndpoint | StoredEndpoint
+  if (!('payment' in stored) || stored.payment.method !== 'usdc-base') {
+    throw new Error(`endpoint ${id} does not have a usdc-base payment config`)
+  }
+  const { tempo: before, ...rest } = stored.payment
+  let payment: EndpointPaymentConfig
+  if (options.recipient === null) {
+    payment = rest
+  } else {
+    const recipient = options.recipient === true ? stored.payment.recipient : options.recipient
+    if (!isAddress(recipient, { strict: false })) {
+      throw new Error('tempo.recipient must be a valid EVM address')
+    }
+    payment = { ...rest, tempo: { recipient: getAddress(recipient) } }
+  }
+  if (options.apply) {
+    await kv.put(id, JSON.stringify({ ...stored, payment }))
+  }
+  return { after: payment.tempo, before }
+}
+
 export function createWalletOwner(payment: EndpointPaymentConfig): EndpointOwner {
   return {
     type: 'wallet',
