@@ -58,6 +58,7 @@ See [SECURITY.md](SECURITY.md) for the security model and [AUDIT.md](AUDIT.md) f
 
 - Cloudflare Worker proxy for paid HTTP endpoints
 - `@pimpp/usdc-base` payment method for USDC on Base
+- Optional Tempo OUSD charge offer (mppx `tempo`) for MPP wallets such as Visa CLI
 - `pimpp` CLI for registration and `402 -> pay -> retry`
 - Redis-backed replay protection using atomic transaction-id claims, with release/consume delivery semantics
 - `/g/*` gateway: a passthrough discovery proxy to services listed in the `mpp.dev` registry (it does not charge; the upstream service issues its own `402`)
@@ -65,8 +66,48 @@ See [SECURITY.md](SECURITY.md) for the security model and [AUDIT.md](AUDIT.md) f
 
 ## Payment methods
 
-- `usdc-base`: USDC transfer on Base, verified by transaction receipt.
-`usdc-base` supports one-shot charges only. The former `tempo-usd` method was removed on 2026-12-12; registering `payment.method: "tempo-usd"` now returns 400.
+- `usdc-base` (primary): USDC transfer on Base, verified by transaction receipt.
+- `tempo` (optional extra offer): the standard [mppx](https://github.com/wevm/mppx) Tempo `charge` in OUSD, for MPP wallets that pay Tempo challenges, including Visa CLI. The payer sends a signed transaction (pull credential) and the gateway broadcasts and confirms it before forwarding the request.
+
+`usdc-base` and `tempo` support one-shot charges only. The former `tempo-usd` method (a custom adapter) was removed on 2026-12-12; registering `payment.method: "tempo-usd"` still returns 400. Tempo is not a replacement method id: it is an additional offer on a `usdc-base` endpoint.
+
+### Tempo charge offer (opt-in)
+
+Off by default. Both switches must be on for an endpoint to advertise Tempo:
+
+1. Deployment: `TEMPO_ENABLED=true` (optionally `TEMPO_NETWORK=mainnet|testnet`, default `mainnet`; `TEMPO_RPC_URL` overrides the mppx default RPC).
+2. Endpoint: `payment.tempo` in the registration body, either `true` (recipient = the usdc-base recipient) or `{ "recipient": "0x..." }`.
+
+```json
+{
+  "baseUrl": "https://api.example.com/v1",
+  "payment": { "method": "usdc-base", "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00", "tempo": true },
+  "routePricesUsdc": { "/search": "0.01" }
+}
+```
+
+Existing endpoints can opt in without re-registering (there is no owner-authenticated update API yet) with `scripts/enable-tempo.ts <endpointId> [recipient]` (dry run; `--apply` writes the KV record; `--disable` removes the offer).
+
+The 402 then carries two `WWW-Authenticate: Payment` challenges, `usdc-base` first and `tempo` second. The Tempo challenge is `intent="charge"` in OUSD (`0x20c0000000000000000000006a37DA5C996874BE`, 6 decimals, same address on Tempo mainnet chain 4217 and Moderato testnet chain 42431), priced from the route's USDC price one to one. Replay protection for Tempo uses an atomic Upstash-backed mppx store under the `pimpp:tempo:` key prefix; it is independent of the `spent:<txid>` markers used by `usdc-base`. `/.well-known/payment` lists the `tempo` method when enabled.
+
+#### Tempo delivery semantics: refund-owed
+
+The Tempo transfer is settled before the request is forwarded, so unlike `usdc-base` it cannot be released and the payer's wallet will not resend the credential:
+
+| Upstream outcome | Payment | `Payment-Receipt` | `x-pimpp-payment-status` | Bookkeeping |
+| --- | --- | --- | --- | --- |
+| Anything except 5xx/429 | consumed | yes | `consumed` | paid calls +1 |
+| 5xx, 429, network error or timeout | settled, **refund owed** | yes | `refund-owed` | refund record written |
+
+For a network error or timeout the response is the usual `502 {"error":"upstream unavailable","payment":"refund-owed"}` (no retry hint); for 5xx/429 the sanitized upstream response is returned. Refund records are the endpoint owner's to settle (refund the payer from the recipient wallet). Each is a JSON entry in the Redis list `pimpp:refunds:<endpointId>` (newest first, capped at 1000, no TTL) and is also logged as `REFUND`:
+
+```json
+{"at":"2026-12-13T10:00:00.000Z","challengeId":"...","route":"/search","amountAtomic":"10000","currency":"0x20c0...74BE","recipient":"0x...","payer":"0x...","reference":"0x<tx hash>","upstreamStatus":503}
+```
+
+Read them with `redis-cli LRANGE pimpp:refunds:<endpointId> 0 -1` (or the Upstash console / REST `LRANGE`). There is no owner-authenticated read API yet, so they are not exposed over HTTP.
+
+Test the Tempo flow against Moderato testnet with `E2E_TEMPO_PRIVATE_KEY=0x... npx tsx scripts/e2e-tempo.ts <endpoint url> testnet`, and `usdc-base` (real Base USDC) with `scripts/e2e-usdc-base.ts` or `pimpp request`.
 
 Supported today: `usdc-base` on Base mainnet (chain id 8453), one-shot charges. Planned or not supported: MPP sessions, streaming, vouchers, endpoint update/delete and owner authentication.
 
@@ -267,6 +308,8 @@ UPSTASH_REDIS_REST_TOKEN=            # required for challenge and replay state
 PIMP_PRIVATE_KEY=
 ```
 
+`PIMP_SECRET` should be at least 32 bytes (`openssl rand -base64 32`); mppx requires that for the challenge HMAC key. Shorter secrets still work: they are stretched with SHA-256 (challenge ids differ from those issued before the stretch).
+
 Optional Worker configuration and defaults:
 
 ```bash
@@ -288,6 +331,9 @@ PIMP_REGISTER_INSTRUCTIONS=Call one of the proxied URLs. Unpaid requests receive
 USDC_CONFIRMATION_POLL_INTERVAL_MS=1000
 USDC_CONFIRMATION_POLL_ATTEMPTS=10
 USDC_CONFIRMATION_BLOCKS=1
+TEMPO_ENABLED=false                   # "true" advertises the Tempo charge on endpoints with payment.tempo
+TEMPO_NETWORK=mainnet                 # mainnet (chain 4217) | testnet (chain 42431)
+TEMPO_RPC_URL=                        # optional; defaults to the mppx Tempo RPCs
 ```
 
 TTL and polling values must be positive integers. Challenge state, replay prevention, paid-call counters and rate limits use Upstash Redis; replay prevention depends on the atomic `SET ... NX` claim for `spent:<txid>` (txids are lowercased first).
