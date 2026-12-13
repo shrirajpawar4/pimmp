@@ -79,7 +79,7 @@ describe('usdcBase server', () => {
 
     assert.deepEqual(
       { ...receipt, timestamp: 'redacted' },
-      { ...Receipt.from({ method: 'usdc-base', reference: '0xtx', status: 'success', timestamp: receipt.timestamp }), timestamp: 'redacted' },
+      { ...Receipt.from({ method: 'usdcbase', reference: '0xtx', status: 'success', timestamp: receipt.timestamp }), timestamp: 'redacted' },
     )
   })
 })

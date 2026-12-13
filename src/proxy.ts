@@ -70,7 +70,7 @@ export async function handleProxyRequest(
   waitUntil?: (promise: Promise<unknown>) => void,
   deps: PaymentHandlerDeps = {},
 ) {
-  if ((endpoint.payment as { method: string }).method !== 'usdc-base') {
+  if ((endpoint.payment as { method: string }).method !== 'usdcbase') {
     return jsonResponse({ error: 'payment method no longer supported' }, 410)
   }
 
@@ -117,7 +117,7 @@ export async function handleProxyRequest(
       logWarn('RATELIMIT', `challenge limiter unavailable error=${formatError(error)}`)
     }
 
-    // One 402 can carry several offers (usdc-base, optionally tempo); store state for each.
+    // One 402 can carry several offers (usdcbase, optionally tempo); store state for each.
     const challenges = Challenge.fromResponseList(result.challenge)
     const issuedAt = Date.now()
     const pending: Array<{ id: string; state: ChallengeState }> = []
@@ -161,7 +161,7 @@ export async function handleProxyRequest(
 
   const txid = state.txid
   const challengeId = state.challengeId
-  // usdc-base verification sets `state.txid`; otherwise mppx already settled a Tempo transfer.
+  // usdcbase verification sets `state.txid`; otherwise mppx already settled a Tempo transfer.
   const tempoPayment = txid === undefined && tempo ? state.tempo : undefined
   const upstreamUrl = buildUpstreamUrl(endpoint.originUrl, suffix, url.searchParams, endpoint.upstreamQuery)
   logStage('PROXY', `forward id=${endpoint.id} upstream=${redactUrl(upstreamUrl)} query=${describeQuery(url.search)}`)

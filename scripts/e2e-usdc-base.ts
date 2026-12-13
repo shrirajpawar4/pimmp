@@ -1,5 +1,5 @@
 /**
- * End-to-end paid call against a gateway URL with the usdc-base client (broadcasts a USDC
+ * End-to-end paid call against a gateway URL with the usdcbase client (broadcasts a USDC
  * transfer on Base, then sends the txid). Spends real USDC on Base mainnet; run deliberately.
  *
  *   PIMP_PRIVATE_KEY=0x... BASE_RPC_URL=https://... npx tsx scripts/e2e-usdc-base.ts <url>

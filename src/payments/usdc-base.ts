@@ -14,7 +14,7 @@ import type { PaymentMethodAdapter } from './types.js'
 import { isValidTempoRecipient } from './tempo.js'
 
 export const usdcBaseAdapter: PaymentMethodAdapter = {
-  method: 'usdc-base',
+  method: 'usdcbase',
   createServerMethod(env, verifyTransfer) {
     return usdcBase({
       confirmationBlocks: getUsdcConfirmationBlocks(env),
@@ -25,7 +25,7 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
     })
   },
   buildChargeRequest(endpoint, matchedRoute, env) {
-    if (endpoint.payment.method !== 'usdc-base') {
+    if (endpoint.payment.method !== 'usdcbase') {
       throw new Error(`Unsupported payment method: ${endpoint.payment.method}`)
     }
 
@@ -102,7 +102,7 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
 
 export function createDefaultUsdcBasePayment(recipient: string): PimpEndpoint['payment'] {
   return {
-    method: 'usdc-base',
+    method: 'usdcbase',
     recipient: getAddress(recipient),
     currency: 'usdc',
     network: 'base',
@@ -112,16 +112,16 @@ export function createDefaultUsdcBasePayment(recipient: string): PimpEndpoint['p
 }
 
 export function normalizeUsdcBasePaymentInput(
-  payment: Extract<RegisterEndpointPaymentInput, { method: 'usdc-base' }>,
+  payment: RegisterEndpointPaymentInput,
 ) {
   if (payment.network && payment.network !== 'base') {
-    throw new Error('usdc-base network must be base')
+    throw new Error('usdcbase network must be base')
   }
   if (payment.chainId && payment.chainId !== USDC_BASE_CHAIN_ID) {
-    throw new Error(`usdc-base chainId must be ${USDC_BASE_CHAIN_ID}`)
+    throw new Error(`usdcbase chainId must be ${USDC_BASE_CHAIN_ID}`)
   }
   if (payment.token && !addressesMatch(payment.token, USDC_BASE_ADDRESS)) {
-    throw new Error(`usdc-base token must be ${USDC_BASE_ADDRESS}`)
+    throw new Error(`usdcbase token must be ${USDC_BASE_ADDRESS}`)
   }
 
   const normalized = createDefaultUsdcBasePayment(payment.recipient)

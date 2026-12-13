@@ -14,7 +14,7 @@ import { base } from 'viem/chains'
 export const USDC_BASE_ADDRESS = getAddress('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
 export const USDC_DECIMALS = 6
 export const USDC_BASE_CHAIN_ID = base.id
-export const usdcBaseMethodName = 'usdc-base'
+export const usdcBaseMethodName = 'usdcbase'
 export const USDC_REFERENCE_STRATEGY = 'calldata-suffix-keccak256'
 
 export const usdcBaseRequestSchema = z.object({

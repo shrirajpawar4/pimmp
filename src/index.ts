@@ -42,15 +42,15 @@ app.get('/templates', (c) =>
 app.get('/.well-known/payment', (c) => {
   const tempoConfig = isTempoEnabled(c.env) ? getTempoConfig(c.env) : null
   return c.json({
-    // Legacy top-level fields (usdc-base) kept for backward compatibility.
+    // Legacy top-level fields (usdcbase) kept for backward compatibility.
     intent: 'charge',
-    method: 'usdc-base',
+    method: 'usdcbase',
     network: 'base',
     token: USDC_BASE_ADDRESS,
     methods: [
       {
         intent: 'charge',
-        method: 'usdc-base',
+        method: 'usdcbase',
         network: 'base',
         chainId: USDC_BASE_CHAIN_ID,
         token: USDC_BASE_ADDRESS,

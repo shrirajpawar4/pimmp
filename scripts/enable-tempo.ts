@@ -5,7 +5,7 @@
  *   npx tsx scripts/enable-tempo.ts <endpointId> [recipient] [--apply]
  *   npx tsx scripts/enable-tempo.ts <endpointId> --disable [--apply]
  *
- * `recipient` defaults to the endpoint's usdc-base recipient. KV is reached through the
+ * `recipient` defaults to the endpoint's usdcbase recipient. KV is reached through the
  * Cloudflare REST API; required environment:
  *   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, ENDPOINTS_KV_NAMESPACE_ID
  */
