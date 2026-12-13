@@ -86,7 +86,7 @@ describe('registerEndpoint', () => {
 
     const stored = JSON.parse(writes[0].value)
     assert.deepEqual(stored.payment, {
-      method: 'usdc-base',
+      method: 'usdcbase',
       recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
       currency: 'usdc',
       network: 'base',
@@ -97,7 +97,7 @@ describe('registerEndpoint', () => {
     assert.equal('destinationWallet' in stored, false)
   })
 
-  it('rejects default usdc-base registration without a destination wallet', async () => {
+  it('rejects default usdcbase registration without a destination wallet', async () => {
     const endpoints = {
       async get() {
         return null
@@ -144,7 +144,7 @@ describe('registerEndpoint', () => {
           },
           routePricesUsdc: { '/search': '0.01' },
         }),
-      /payment method tempo-usd is no longer supported; use usdc-base/,
+      /payment method tempo-usd is no longer supported; use usdcbase/,
     )
   })
 })
@@ -181,7 +181,7 @@ describe('createChallengeState', () => {
         expiresAt: 1_000,
         issuedAt: 500,
         routePath: '/search',
-        paymentMethod: 'usdc-base',
+        paymentMethod: 'usdcbase',
         chargeRequest: {
           amount: '10000',
           currency: 'usdc',

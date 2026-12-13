@@ -6,16 +6,17 @@ import { parseOptionalIntegerInRange } from './config.js'
 import { decryptMap, encryptMap } from './crypto.js'
 import { createDefaultUsdcBasePayment } from './payments/usdc-base.js'
 import { normalizeUsdcBasePaymentInput } from './payments/usdc-base.js'
-import type {
-  Bindings,
-  EndpointPaymentConfig,
-  EndpointOwner,
-  LegacyStoredEndpoint,
-  MatchedRoute,
-  PimpEndpoint,
-  RegisterEndpointInput,
-  RegisterEndpointResult,
-  StoredEndpoint,
+import {
+  LEGACY_USDC_BASE_METHOD,
+  type Bindings,
+  type EndpointPaymentConfig,
+  type EndpointOwner,
+  type LegacyStoredEndpoint,
+  type MatchedRoute,
+  type PimpEndpoint,
+  type RegisterEndpointInput,
+  type RegisterEndpointResult,
+  type StoredEndpoint,
 } from './types.js'
 
 const MIN_PRICE_ATOMIC = 1_000n
@@ -65,7 +66,7 @@ export const registerEndpointInputSchema = z.object({
   payment: z
     .discriminatedUnion('method', [
       z.object({
-        method: z.literal('usdc-base'),
+        method: z.enum(['usdcbase', 'usdc-base']),
         recipient: z.string(),
         chainId: z.number().optional(),
         network: z.string().optional(),
@@ -92,7 +93,7 @@ export function parseRegisterEndpointInput(value: unknown): RegisterEndpointInpu
     typeof (value as { payment?: unknown }).payment === 'object' &&
     (value as { payment: { method?: unknown } | null }).payment?.method === 'tempo-usd'
   ) {
-    throw new Error('payment method tempo-usd is no longer supported; use usdc-base')
+    throw new Error('payment method tempo-usd is no longer supported; use usdcbase')
   }
   const parsed = registerEndpointInputSchema.safeParse(value)
   if (!parsed.success) {
@@ -195,8 +196,8 @@ export async function updateEndpointTempoOffer(
   const raw = await kv.get(id)
   if (!raw) throw new Error(`endpoint ${id} not found`)
   const stored = JSON.parse(raw) as LegacyStoredEndpoint | StoredEndpoint
-  if (!('payment' in stored) || stored.payment.method !== 'usdc-base') {
-    throw new Error(`endpoint ${id} does not have a usdc-base payment config`)
+  if (!('payment' in stored) || ![LEGACY_USDC_BASE_METHOD, 'usdcbase'].includes(stored.payment.method)) {
+    throw new Error(`endpoint ${id} does not have a usdcbase payment config`)
   }
   const { tempo: before, ...rest } = stored.payment
   let payment: EndpointPaymentConfig
@@ -316,11 +317,20 @@ export function validateDestinationWallet(value: string) {
   return getAddress(value)
 }
 
+/** Records written before the rename carry `usdc-base`; normalize on read without rewriting KV. */
+function normalizeStoredPayment(payment: EndpointPaymentConfig): EndpointPaymentConfig {
+  return (payment.method as string) === LEGACY_USDC_BASE_METHOD
+    ? { ...payment, method: 'usdcbase' }
+    : payment
+}
+
 async function hydrateEndpoint(
   env: Bindings,
   stored: LegacyStoredEndpoint | StoredEndpoint,
 ): Promise<PimpEndpoint> {
-  const payment = 'payment' in stored ? stored.payment : createDefaultUsdcBasePayment(stored.destinationWallet)
+  const payment = normalizeStoredPayment(
+    'payment' in stored ? stored.payment : createDefaultUsdcBasePayment(stored.destinationWallet),
+  )
   const owner = 'owner' in stored ? stored.owner : createWalletOwner(payment)
   return {
     callCount: stored.callCount,

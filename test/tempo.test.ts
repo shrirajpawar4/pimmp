@@ -18,6 +18,7 @@ import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { handleProxyRequest } from '../src/proxy.js'
 import {
   createWalletOwner,
+  getEndpoint,
   parseRegisterEndpointInput,
   registerEndpoint,
   updateEndpointTempoOffer,
@@ -76,11 +77,11 @@ describe('tempo currency', () => {
 describe('tempo registration', () => {
   const base = { baseUrl: 'https://api.example.com/v1', routePricesUsdc: { '/search': '0.01' } }
 
-  it('accepts tempo: true and defaults the recipient to the usdc-base recipient', async () => {
+  it('accepts tempo: true and defaults the recipient to the usdcbase recipient', async () => {
     const env = createKvEnv()
     const input = parseRegisterEndpointInput({
       ...base,
-      payment: { method: 'usdc-base', recipient: RECIPIENT, tempo: true },
+      payment: { method: 'usdcbase', recipient: RECIPIENT, tempo: true },
     })
     const registered = await registerEndpoint(env, 'https://pimpp.dev/register', input)
     const stored = JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint
@@ -91,7 +92,7 @@ describe('tempo registration', () => {
     const env = createKvEnv()
     const input = parseRegisterEndpointInput({
       ...base,
-      payment: { method: 'usdc-base', recipient: RECIPIENT, tempo: { recipient: TEMPO_RECIPIENT } },
+      payment: { method: 'usdcbase', recipient: RECIPIENT, tempo: { recipient: TEMPO_RECIPIENT } },
     })
     const registered = await registerEndpoint(env, 'https://pimpp.dev/register', input)
     const stored = JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint
@@ -102,7 +103,7 @@ describe('tempo registration', () => {
     const env = createKvEnv()
     const input = parseRegisterEndpointInput({
       ...base,
-      payment: { method: 'usdc-base', recipient: RECIPIENT },
+      payment: { method: 'usdcbase', recipient: RECIPIENT },
     })
     const registered = await registerEndpoint(env, 'https://pimpp.dev/register', input)
     const stored = JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint
@@ -118,7 +119,7 @@ describe('tempo registration', () => {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
           ...base,
-          payment: { method: 'usdc-base', recipient: RECIPIENT, tempo: { recipient: '0xnope' } },
+          payment: { method: 'usdcbase', recipient: RECIPIENT, tempo: { recipient: '0xnope' } },
         }),
       },
       createKvEnv(),
@@ -143,7 +144,7 @@ describe('tempo registration', () => {
     )
     assert.equal(response.status, 400)
     assert.deepEqual(await response.json(), {
-      error: 'payment method tempo-usd is no longer supported; use usdc-base',
+      error: 'payment method tempo-usd is no longer supported; use usdcbase',
     })
   })
 })
@@ -156,7 +157,7 @@ describe('enable-tempo helper', () => {
       'https://pimpp.dev/register',
       parseRegisterEndpointInput({
         baseUrl: 'https://api.example.com/v1',
-        payment: { method: 'usdc-base', recipient: RECIPIENT },
+        payment: { method: 'usdcbase', recipient: RECIPIENT },
         routePricesUsdc: { '/search': '0.01' },
       }),
     )
@@ -201,8 +202,64 @@ describe('enable-tempo helper', () => {
   })
 })
 
+describe('usdcbase rename compatibility', () => {
+  const base = { baseUrl: 'https://api.example.com/v1', routePricesUsdc: { '/search': '0.01' } }
+
+  it('stores the deprecated usdc-base registration alias as usdcbase', async () => {
+    const env = createKvEnv()
+    const registered = await registerEndpoint(
+      env,
+      'https://pimpp.dev/register',
+      parseRegisterEndpointInput({ ...base, payment: { method: 'usdc-base', recipient: RECIPIENT } }),
+    )
+    assert.equal((JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint).payment.method, 'usdcbase')
+  })
+
+  it('loads a stored usdc-base record as usdcbase and offers method="usdcbase"', async () => {
+    const redis = new FakeRedis()
+    const env = createKvEnv()
+    const endpoint = createEndpoint()
+    const legacy = {
+      ...endpoint,
+      payment: { ...endpoint.payment, method: 'usdc-base' },
+      upstreamHeaders: undefined,
+      upstreamQuery: undefined,
+    }
+    env.stored.set('ep1', JSON.stringify(legacy))
+    const loaded = (await getEndpoint(env, 'ep1'))!
+    assert.equal(loaded.payment.method, 'usdcbase')
+    assert.equal(env.stored.get('ep1'), JSON.stringify(legacy))
+
+    installFetch(redis)
+    const response = await unpaid(env, loaded)
+    assert.equal(response.status, 402)
+    assert.deepEqual(Challenge.fromResponseList(response).map((c) => c.method), ['usdcbase'])
+    assert.match(response.headers.get('www-authenticate')!, /method="usdcbase"/)
+  })
+
+  it('still returns 410 for an unknown stored method', async () => {
+    const endpoint = { ...createEndpoint(), payment: { ...createEndpoint().payment, method: 'tempo-usd' } }
+    const response = await handleProxyRequest(
+      new Request(`${URL_BASE}/search`),
+      createRedisEnv(),
+      endpoint as unknown as PimpEndpoint,
+      '/search',
+    )
+    assert.equal(response.status, 410)
+  })
+
+  it('lets enable-tempo update a record that still says usdc-base', async () => {
+    const env = createKvEnv()
+    const endpoint = createEndpoint()
+    env.stored.set('legacy', JSON.stringify({ ...endpoint, payment: { ...endpoint.payment, method: 'usdc-base' } }))
+    const result = await updateEndpointTempoOffer(env.ENDPOINTS, 'legacy', { apply: true, recipient: true })
+    assert.deepEqual(result.after, { recipient: RECIPIENT })
+    assert.equal(JSON.parse(env.stored.get('legacy')!).payment.method, 'usdc-base')
+  })
+})
+
 describe('402 challenges', () => {
-  it('issues exactly one usdc-base challenge when tempo is off', async () => {
+  it('issues exactly one usdcbase challenge when tempo is off', async () => {
     const { redis, env } = setup({}, true)
     installFetch(redis)
     const response = await unpaid(env, createEndpoint({ tempo: true }))
@@ -210,7 +267,7 @@ describe('402 challenges', () => {
     const challenges = Challenge.fromResponseList(response)
     assert.deepEqual(
       challenges.map((challenge) => challenge.method),
-      ['usdc-base'],
+      ['usdcbase'],
     )
   })
 
@@ -221,11 +278,11 @@ describe('402 challenges', () => {
     const challenges = Challenge.fromResponseList(response)
     assert.deepEqual(
       challenges.map((challenge) => challenge.method),
-      ['usdc-base'],
+      ['usdcbase'],
     )
   })
 
-  it('issues usdc-base then tempo and stores state for both', async () => {
+  it('issues usdcbase then tempo and stores state for both', async () => {
     const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
     installFetch(redis)
     const response = await unpaid(env, createEndpoint({ tempo: true }))
@@ -233,11 +290,11 @@ describe('402 challenges', () => {
     const challenges = Challenge.fromResponseList(response)
     assert.deepEqual(
       challenges.map((challenge) => challenge.method),
-      ['usdc-base', 'tempo'],
+      ['usdcbase', 'tempo'],
     )
 
     const [usdc, tempo] = challenges.map((challenge) => storedState(redis, challenge.id))
-    assert.equal(usdc.paymentMethod, 'usdc-base')
+    assert.equal(usdc.paymentMethod, 'usdcbase')
     assert.equal(usdc.chargeRequest.amount, '10000')
     assert.equal(usdc.chargeRequest.currency, 'usdc')
     assert.equal(tempo.paymentMethod, 'tempo')
@@ -251,7 +308,7 @@ describe('402 challenges', () => {
   it('lists the tempo offer in /.well-known/payment only when enabled', async () => {
     const off = await app.request('https://pimpp.dev/.well-known/payment', {}, createKvEnv())
     const offBody = (await off.json()) as { methods: Array<{ method: string }> }
-    assert.deepEqual(offBody.methods.map((m) => m.method), ['usdc-base'])
+    assert.deepEqual(offBody.methods.map((m) => m.method), ['usdcbase'])
 
     const on = await app.request(
       'https://pimpp.dev/.well-known/payment',
@@ -261,7 +318,7 @@ describe('402 challenges', () => {
     const onBody = (await on.json()) as {
       methods: Array<{ chainId?: number; currency?: string; method: string; network?: string }>
     }
-    assert.deepEqual(onBody.methods.map((m) => m.method), ['usdc-base', 'tempo'])
+    assert.deepEqual(onBody.methods.map((m) => m.method), ['usdcbase', 'tempo'])
     assert.equal(onBody.methods[1]?.chainId, 42431)
     assert.equal(onBody.methods[1]?.network, 'testnet')
     assert.equal(onBody.methods[1]?.currency, TEMPO_OUSD_ADDRESS)
@@ -269,7 +326,7 @@ describe('402 challenges', () => {
 })
 
 describe('cross-method misuse', () => {
-  it('rejects a usdc-base credential built from the tempo challenge', async () => {
+  it('rejects a usdcbase credential built from the tempo challenge', async () => {
     const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     const verify = mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
@@ -277,7 +334,7 @@ describe('cross-method misuse', () => {
 
     const challenges = Challenge.fromResponseList(await unpaid(env, endpoint, deps()))
     const tempoChallenge = challenges.find((challenge) => challenge.method === 'tempo')!
-    // The challenge is HMAC-bound to method "tempo": a usdc-base style payload must not pass.
+    // The challenge is HMAC-bound to method "tempo": a usdcbase style payload must not pass.
     const credential = Credential.serialize({ challenge: tempoChallenge, payload: { txid: TXID } })
     const response = await paid(env, endpoint, credential, deps())
 
@@ -286,14 +343,14 @@ describe('cross-method misuse', () => {
     assert.equal(verify.mock.callCount(), 0)
   })
 
-  it('rejects a usdc-base challenge id re-labelled as tempo before anything is broadcast', async () => {
+  it('rejects a usdcbase challenge id re-labelled as tempo before anything is broadcast', async () => {
     const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     const endpoint = createEndpoint({ tempo: true })
     const broadcasts: string[] = []
 
     const challenges = Challenge.fromResponseList(await unpaid(env, endpoint, deps()))
-    const usdcChallenge = challenges.find((challenge) => challenge.method === 'usdc-base')!
+    const usdcChallenge = challenges.find((challenge) => challenge.method === 'usdcbase')!
     const credential = Credential.serialize({
       challenge: usdcChallenge,
       payload: { hash: TEMPO_HASH, type: 'hash' },
@@ -316,7 +373,7 @@ describe('cross-method misuse', () => {
     // Simulate a tampered/expired store entry: the tempo challenge id now maps to usdc state.
     const key = `challenge:${tempoChallenge.id}`
     const state = JSON.parse(redis.get(key)!) as ChallengeState
-    redis.store.set(key, { value: JSON.stringify({ ...state, paymentMethod: 'usdc-base' }) })
+    redis.store.set(key, { value: JSON.stringify({ ...state, paymentMethod: 'usdcbase' }) })
 
     const credential = Credential.serialize({
       challenge: tempoChallenge,
@@ -407,13 +464,13 @@ describe('tempo delivery', () => {
     assert.equal(redis.lists.get('pimpp:refunds:ep1')?.length, 1000)
   })
 
-  it('leaves usdc-base release semantics untouched when tempo is enabled', async () => {
+  it('leaves usdcbase release semantics untouched when tempo is enabled', async () => {
     const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
     installFetch(redis, () => new Response('down', { status: 503 }))
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
     const endpoint = createEndpoint({ tempo: true })
     const challenges = Challenge.fromResponseList(await unpaid(env, endpoint, deps()))
-    const usdcChallenge = challenges.find((challenge) => challenge.method === 'usdc-base')!
+    const usdcChallenge = challenges.find((challenge) => challenge.method === 'usdcbase')!
     const credential = Credential.serialize({ challenge: usdcChallenge, payload: { txid: TXID } })
 
     const response = await paid(env, endpoint, credential, deps())

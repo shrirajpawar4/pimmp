@@ -3,10 +3,13 @@ export type EncryptedValue = {
   iv: string
 }
 
-export type PaymentMethodId = 'usdc-base'
+export type PaymentMethodId = 'usdcbase'
 
 /** Method ids a stored challenge can belong to: the endpoint's primary method or the Tempo offer. */
 export type ChallengeMethodId = PaymentMethodId | 'tempo'
+
+/** Pre-rename wire/stored id, still accepted on registration and read from old records. */
+export const LEGACY_USDC_BASE_METHOD = 'usdc-base'
 
 export type TempoOfferConfig = {
   recipient: string
@@ -21,7 +24,7 @@ export type PaymentCharge = {
 }
 
 export type UsdcBasePaymentConfig = {
-  method: 'usdc-base'
+  method: 'usdcbase'
   recipient: string
   currency: 'usdc'
   network: 'base'
@@ -40,7 +43,8 @@ export type EndpointOwner = {
 }
 
 export type RegisterEndpointPaymentInput = {
-  method: 'usdc-base'
+  /** `usdc-base` is a deprecated alias for `usdcbase`. */
+  method: 'usdcbase' | 'usdc-base'
   recipient: string
   chainId?: 8453
   network?: 'base'

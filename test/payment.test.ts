@@ -20,7 +20,7 @@ afterEach(() => {
 })
 
 describe('resolvePaymentVerification', () => {
-  it('accepts the current usdc-base challenge snapshot', () => {
+  it('accepts the current usdcbase challenge snapshot', () => {
     const endpoint = createEndpoint()
     const result = resolvePaymentVerification({
       challenge: createChallenge(endpoint),
@@ -32,6 +32,16 @@ describe('resolvePaymentVerification', () => {
     if (!result.ok) return
     assert.equal(result.matchedRoute.path, '/search')
     assert.equal(result.chargeRequest.recipient, endpoint.payment.recipient)
+  })
+
+  it('treats a challenge state stored with the pre-rename usdc-base id as usdcbase', () => {
+    const endpoint = createEndpoint()
+    const challenge = {
+      ...createChallenge(endpoint),
+      paymentMethod: 'usdc-base',
+    } as unknown as ChallengeState
+    const result = resolvePaymentVerification({ challenge, endpoint, now: 1_000 })
+    assert.equal(result.ok, true)
   })
 
   it('rejects a mismatched challenge payment method', () => {
@@ -100,7 +110,7 @@ describe('resolvePaymentVerification', () => {
     })
   })
 
-  it('accepts legacy challenge state for the existing usdc-base flow', () => {
+  it('accepts legacy challenge state for the existing usdcbase flow', () => {
     const endpoint = createEndpoint()
     const legacyChallenge: LegacyChallengeState = {
       endpointId: endpoint.id,

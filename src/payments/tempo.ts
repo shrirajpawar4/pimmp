@@ -6,7 +6,7 @@ import { tempo as tempoMainnetChain, tempoModerato as tempoTestnetChain } from '
 import type { Bindings, MatchedRoute, PaymentCharge, PimpEndpoint } from '../types.js'
 
 /**
- * Optional Tempo `charge` offer served next to usdc-base. This is the standard mppx `tempo`
+ * Optional Tempo `charge` offer served next to usdcbase. This is the standard mppx `tempo`
  * method (what Visa CLI and other MPP wallets speak), NOT the removed `tempo-usd` adapter.
  */
 export const TEMPO_METHOD = 'tempo'

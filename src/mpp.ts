@@ -107,7 +107,7 @@ export function createPaymentHandler(
     ): (request: Request) => Promise<PaymentResult>
   }
 
-  /** Builds the request handler: usdc-base alone, or usdc-base then tempo composed in one 402. */
+  /** Builds the request handler: usdcbase alone, or usdcbase then tempo composed in one 402. */
   function charge(parameters: {
     matchedRoute: MatchedRoute
     usdcBaseRequest: PaymentCharge
@@ -118,7 +118,7 @@ export function createPaymentHandler(
     const built = buildTempoCharge(endpoint, parameters.matchedRoute, tempoConfig, tempoRecipient)
     return {
       handler: mppx.compose(
-        ['usdc-base/charge', parameters.usdcBaseRequest],
+        ['usdcbase/charge', parameters.usdcBaseRequest],
         ['tempo/charge', built.route],
       ),
       tempo: { charge: built.charge, config: tempoConfig, route: built.route },
