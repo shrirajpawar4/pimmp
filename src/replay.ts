@@ -81,6 +81,32 @@ export async function incrementReleasedCalls(env: Bindings, endpointId: string) 
   await getRedis(env).incr(`calls_released:${endpointId}`)
 }
 
+export const MAX_REFUND_RECORDS = 1000
+
+export type RefundOwedRecord = {
+  amountAtomic: string
+  at: string
+  challengeId?: string
+  currency: string
+  payer?: string
+  recipient: string
+  reference?: string
+  route: string
+  upstreamStatus: number | 'network'
+}
+
+export function refundListKey(endpointId: string) {
+  return `pimpp:refunds:${endpointId}`
+}
+
+/** Newest-first list of settled Tempo payments whose delivery failed. Capped, no TTL. */
+export async function recordRefundOwed(env: Bindings, endpointId: string, record: RefundOwedRecord) {
+  const key = refundListKey(endpointId)
+  const redis = getRedis(env)
+  await redis.lpush(key, JSON.stringify(record))
+  await redis.ltrim(key, 0, MAX_REFUND_RECORDS - 1)
+}
+
 export async function getCallCounts(env: Bindings, endpointId: string) {
   const redis = getRedis(env)
   const [paid, released] = await Promise.all([

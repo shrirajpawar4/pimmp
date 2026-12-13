@@ -11,6 +11,7 @@ import { getAddress, isAddressEqual } from 'viem'
 import { parseOptionalPositiveInteger } from '../config.js'
 import type { Bindings, PaymentCharge, PimpEndpoint, RegisterEndpointPaymentInput } from '../types.js'
 import type { PaymentMethodAdapter } from './types.js'
+import { isValidTempoRecipient } from './tempo.js'
 
 export const usdcBaseAdapter: PaymentMethodAdapter = {
   method: 'usdc-base',
@@ -123,7 +124,13 @@ export function normalizeUsdcBasePaymentInput(
     throw new Error(`usdc-base token must be ${USDC_BASE_ADDRESS}`)
   }
 
-  return createDefaultUsdcBasePayment(payment.recipient)
+  const normalized = createDefaultUsdcBasePayment(payment.recipient)
+  if (payment.tempo === undefined) return normalized
+  const tempoRecipient = payment.tempo === true ? normalized.recipient : payment.tempo.recipient
+  if (!isValidTempoRecipient(tempoRecipient)) {
+    throw new Error('tempo.recipient must be a valid EVM address')
+  }
+  return { ...normalized, tempo: { recipient: getAddress(tempoRecipient) } }
 }
 
 export function getUsdcReferenceMode(env: Pick<Bindings, 'USDC_BASE_REFERENCE_MODE'>) {

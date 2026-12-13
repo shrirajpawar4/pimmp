@@ -5,6 +5,13 @@ export type EncryptedValue = {
 
 export type PaymentMethodId = 'usdc-base'
 
+/** Method ids a stored challenge can belong to: the endpoint's primary method or the Tempo offer. */
+export type ChallengeMethodId = PaymentMethodId | 'tempo'
+
+export type TempoOfferConfig = {
+  recipient: string
+}
+
 export type PaymentCharge = {
   amount: string
   currency: string
@@ -20,6 +27,8 @@ export type UsdcBasePaymentConfig = {
   network: 'base'
   chainId: 8453
   token: string
+  /** Opt-in Tempo OUSD charge offer (only used while TEMPO_ENABLED=true). */
+  tempo?: TempoOfferConfig
 }
 
 export type EndpointPaymentConfig = UsdcBasePaymentConfig
@@ -36,6 +45,7 @@ export type RegisterEndpointPaymentInput = {
   chainId?: 8453
   network?: 'base'
   token?: string
+  tempo?: true | TempoOfferConfig
 }
 
 export type StoredEndpoint = {
@@ -110,7 +120,7 @@ export type ChallengeState = {
   /** Issuance time in ms. Absent on challenge states written before payment binding. */
   issuedAt?: number
   routePath: string
-  paymentMethod: PaymentMethodId
+  paymentMethod: ChallengeMethodId
   chargeRequest: PaymentCharge
 }
 
@@ -151,6 +161,9 @@ export type Bindings = {
   PIMP_SERVICE_NAME?: string
   PIMP_SPENT_TTL_SECONDS?: string
   PIMP_UPSTREAM_TIMEOUT_MS?: string
+  TEMPO_ENABLED?: string
+  TEMPO_NETWORK?: string
+  TEMPO_RPC_URL?: string
   UPSTASH_REDIS_REST_TOKEN: string
   UPSTASH_REDIS_REST_URL: string
   USDC_BASE_REFERENCE_MODE?: string
