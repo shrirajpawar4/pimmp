@@ -85,6 +85,11 @@ export async function handleProxyRequest(
   const result = await mppx.charge(chargeRequest)(request)
 
   if (result.status === 402) {
+    // mppx answers internal verification errors with a non-402 response (e.g. 500). There is no
+    // challenge to store in that case; fail closed by returning it untouched.
+    if (result.challenge.status !== 402) {
+      return result.challenge
+    }
     const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
     try {
       const limit = await checkRateLimit(

@@ -9,3 +9,7 @@ id = "replace-me"
 [[kv_namespaces]]
 binding = "GATEWAY_CACHE"
 id = "replace-me"
+
+# mppx lazily imports the MCP SDK for its (unused) MCP transport; stub it out of the bundle.
+[alias]
+"@modelcontextprotocol/sdk/types.js" = "./src/stubs/mcp-types.ts"
