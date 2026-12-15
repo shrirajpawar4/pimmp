@@ -1,6 +1,6 @@
 {
   "name": "pimpp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "CLI for MPP-compatible USDC-on-Base endpoints and pimpp proxies.",
   "license": "MIT",
   "type": "module",
@@ -22,8 +22,8 @@
     "base"
   ],
   "dependencies": {
-    "@pimpp/usdc-base": "^0.1.0",
-    "mppx": "^0.4.8",
+    "@pimpp/usdc-base": "^0.2.0",
+    "mppx": "^0.22.14",
     "viem": "^2.28.0"
   }
 }

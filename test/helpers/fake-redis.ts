@@ -10,9 +10,15 @@ type Entry = { expiresAt?: number; value: string }
  */
 export class FakeRedis {
   readonly store = new Map<string, Entry>()
+  readonly lists = new Map<string, string[]>()
   readonly commands: unknown[][] = []
   /** Return true to make the request fail with HTTP 500. */
   fail?: (command: unknown[]) => boolean
+
+  /** Absolute expiry (epoch ms) of a key set with EX/PX/PXAT, or undefined if it has none. */
+  expiresAt(key: string) {
+    return this.store.get(key)?.expiresAt
+  }
 
   get(key: string) {
     const entry = this.store.get(key)
@@ -36,11 +42,20 @@ export class FakeRedis {
         const nx = flags.includes('nx')
         const xx = flags.includes('xx')
         const exIndex = flags.indexOf('ex')
+        const pxatIndex = flags.indexOf('pxat')
+        const pxIndex = flags.indexOf('px')
         const exists = this.get(key) !== null
         if ((nx && exists) || (xx && !exists)) return null
         this.store.set(key, {
           value,
-          expiresAt: exIndex >= 0 ? Date.now() + Number(args[2 + exIndex + 1]) * 1000 : undefined,
+          expiresAt:
+            exIndex >= 0
+              ? Date.now() + Number(args[2 + exIndex + 1]) * 1000
+              : pxIndex >= 0
+                ? Date.now() + Number(args[2 + pxIndex + 1])
+                : pxatIndex >= 0
+                  ? Number(args[2 + pxatIndex + 1])
+                  : undefined,
         })
         return 'OK'
       }
@@ -69,6 +84,24 @@ export class FakeRedis {
           return 1
         }
         return 0
+      }
+      case 'lpush': {
+        const key = String(args[0])
+        const list = this.lists.get(key) ?? []
+        list.unshift(...args.slice(1).map(String))
+        this.lists.set(key, list)
+        return list.length
+      }
+      case 'ltrim': {
+        const key = String(args[0])
+        const list = this.lists.get(key) ?? []
+        this.lists.set(key, list.slice(Number(args[1]), Number(args[2]) + 1))
+        return 'OK'
+      }
+      case 'lrange': {
+        const list = this.lists.get(String(args[0])) ?? []
+        const stop = Number(args[2])
+        return list.slice(Number(args[1]), stop === -1 ? undefined : stop + 1)
       }
       default:
         throw new Error(`FakeRedis: unsupported command ${String(name)}`)

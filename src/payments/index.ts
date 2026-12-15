@@ -3,7 +3,7 @@ import type { PaymentMethodAdapter } from './types.js'
 import { usdcBaseAdapter } from './usdc-base.js'
 
 const PAYMENT_METHOD_ADAPTERS: Record<PaymentMethodId, PaymentMethodAdapter> = {
-  'usdc-base': usdcBaseAdapter,
+  'usdcbase': usdcBaseAdapter,
 }
 
 export function getPaymentAdapter(method: PaymentMethodId): PaymentMethodAdapter {

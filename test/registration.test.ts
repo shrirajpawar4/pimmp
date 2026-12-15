@@ -181,21 +181,21 @@ describe('validateOriginUrl SSRF protection', () => {
 })
 
 describe('GET /.well-known/payment', () => {
-  it('advertises only usdc-base while keeping legacy fields', async () => {
+  it('advertises only usdcbase while keeping legacy fields', async () => {
     const response = await app.request('https://pimpp.dev/.well-known/payment', {}, createEnv())
     const body = (await response.json()) as Record<string, unknown> & {
       methods: Array<Record<string, unknown>>
     }
-    assert.equal(body.method, 'usdc-base')
+    assert.equal(body.method, 'usdcbase')
     assert.equal(body.intent, 'charge')
     assert.equal(body.network, 'base')
     assert.ok(body.token)
-    assert.deepEqual(body.methods.map((m) => m.method), ['usdc-base'])
+    assert.deepEqual(body.methods.map((m) => m.method), ['usdcbase'])
     assert.equal(body.methods[0].chainId, 8453)
   })
 })
 
-describe('usdc-base reference mode', () => {
+describe('usdcbase reference mode', () => {
   const payment = createDefaultUsdcBasePayment(WALLET)
   const endpoint = {
     callCount: 0,

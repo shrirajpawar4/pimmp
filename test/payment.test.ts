@@ -7,7 +7,7 @@ import { resolvePaymentVerification, validateAndConsumePayment } from '../src/pa
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { getPaymentAdapter, usdcBaseAdapter } from '../src/payments/index.js'
 import { createWalletOwner } from '../src/registry.js'
-import { claimTxid, DEFAULT_SPENT_TTL_SECONDS, storeChallenge } from '../src/replay.js'
+import { CHALLENGE_STORE_MARGIN_SECONDS, claimTxid, DEFAULT_SPENT_TTL_SECONDS, storeChallenge } from '../src/replay.js'
 import type { Bindings, ChallengeState, LegacyChallengeState, PimpEndpoint } from '../src/types.js'
 
 const originalFetch = globalThis.fetch
@@ -20,7 +20,7 @@ afterEach(() => {
 })
 
 describe('resolvePaymentVerification', () => {
-  it('accepts the current usdc-base challenge snapshot', () => {
+  it('accepts the current usdcbase challenge snapshot', () => {
     const endpoint = createEndpoint()
     const result = resolvePaymentVerification({
       challenge: createChallenge(endpoint),
@@ -32,6 +32,16 @@ describe('resolvePaymentVerification', () => {
     if (!result.ok) return
     assert.equal(result.matchedRoute.path, '/search')
     assert.equal(result.chargeRequest.recipient, endpoint.payment.recipient)
+  })
+
+  it('treats a challenge state stored with the pre-rename usdc-base id as usdcbase', () => {
+    const endpoint = createEndpoint()
+    const challenge = {
+      ...createChallenge(endpoint),
+      paymentMethod: 'usdc-base',
+    } as unknown as ChallengeState
+    const result = resolvePaymentVerification({ challenge, endpoint, now: 1_000 })
+    assert.equal(result.ok, true)
   })
 
   it('rejects a mismatched challenge payment method', () => {
@@ -100,7 +110,7 @@ describe('resolvePaymentVerification', () => {
     })
   })
 
-  it('accepts legacy challenge state for the existing usdc-base flow', () => {
+  it('accepts legacy challenge state for the existing usdcbase flow', () => {
     const endpoint = createEndpoint()
     const legacyChallenge: LegacyChallengeState = {
       endpointId: endpoint.id,
@@ -269,7 +279,7 @@ describe('storeChallenge', () => {
     assert.equal(redis.commands.length, 1)
     assert.equal(redis.commands[0][0][0], 'set')
     assert.equal(redis.commands[0][0][1], 'challenge:challenge-1')
-    assert.deepEqual(redis.commands[0][0].slice(-2), ['ex', 123])
+    assert.deepEqual(redis.commands[0][0].slice(-2), ['ex', 123 + CHALLENGE_STORE_MARGIN_SECONDS])
   })
 })
 

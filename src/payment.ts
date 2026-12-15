@@ -2,7 +2,14 @@ import { logError, logStage, logSuccess, logWarn } from './log.js'
 import { getPaymentAdapter } from './payments/index.js'
 import { matchRoutePrice } from './registry.js'
 import { claimTxid, getChallenge, getChallengeTtlSeconds, isSpent } from './replay.js'
-import type { Bindings, ChallengeState, LegacyChallengeState, PaymentCharge, PimpEndpoint } from './types.js'
+import {
+  LEGACY_USDC_BASE_METHOD,
+  type Bindings,
+  type ChallengeState,
+  type LegacyChallengeState,
+  type PaymentCharge,
+  type PimpEndpoint,
+} from './types.js'
 
 export const TXID_PATTERN = /^0x[0-9a-fA-F]{64}$/
 const CLOCK_SKEW_SECONDS = 30
@@ -129,7 +136,14 @@ export function resolvePaymentVerification(parameters: {
   }
 
   const adapter = getPaymentAdapter(endpoint.payment.method)
-  if ('paymentMethod' in challenge && challenge.paymentMethod !== endpoint.payment.method) {
+  // States stored before the rename say `usdc-base`; they are the same method.
+  const challengeMethod =
+    'paymentMethod' in challenge && (challenge.paymentMethod as string) === LEGACY_USDC_BASE_METHOD
+      ? 'usdcbase'
+      : 'paymentMethod' in challenge
+        ? challenge.paymentMethod
+        : undefined
+  if (challengeMethod !== undefined && challengeMethod !== endpoint.payment.method) {
     return { ok: false, error: 'challenge payment method mismatch' }
   }
 
@@ -159,7 +173,7 @@ function toStoredChargeRequest(
     return challenge.chargeRequest
   }
 
-  if (endpoint.payment.method !== 'usdc-base') {
+  if (endpoint.payment.method !== 'usdcbase') {
     return null
   }
 
