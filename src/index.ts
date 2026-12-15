@@ -39,6 +39,10 @@ app.get('/templates', (c) =>
   }),
 )
 
+app.get('/robots.txt', (c) =>
+  c.text('User-agent: *\nDisallow: /g/\nDisallow: /gateway/\nDisallow: /p/\n'),
+)
+
 app.get('/.well-known/payment', (c) => {
   const tempoConfig = isTempoEnabled(c.env) ? getTempoConfig(c.env) : null
   return c.json({
