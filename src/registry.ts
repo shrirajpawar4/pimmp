@@ -6,16 +6,17 @@ import { parseOptionalIntegerInRange } from './config.js'
 import { decryptMap, encryptMap } from './crypto.js'
 import { createDefaultUsdcBasePayment } from './payments/usdc-base.js'
 import { normalizeUsdcBasePaymentInput } from './payments/usdc-base.js'
-import type {
-  Bindings,
-  EndpointPaymentConfig,
-  EndpointOwner,
-  LegacyStoredEndpoint,
-  MatchedRoute,
-  PimpEndpoint,
-  RegisterEndpointInput,
-  RegisterEndpointResult,
-  StoredEndpoint,
+import {
+  LEGACY_USDC_BASE_METHOD,
+  type Bindings,
+  type EndpointPaymentConfig,
+  type EndpointOwner,
+  type LegacyStoredEndpoint,
+  type MatchedRoute,
+  type PimpEndpoint,
+  type RegisterEndpointInput,
+  type RegisterEndpointResult,
+  type StoredEndpoint,
 } from './types.js'
 
 const MIN_PRICE_ATOMIC = 1_000n
@@ -65,11 +66,12 @@ export const registerEndpointInputSchema = z.object({
   payment: z
     .discriminatedUnion('method', [
       z.object({
-        method: z.literal('usdc-base'),
+        method: z.enum(['usdcbase', 'usdc-base']),
         recipient: z.string(),
         chainId: z.number().optional(),
         network: z.string().optional(),
         token: z.string().optional(),
+        tempo: z.union([z.literal(true), z.object({ recipient: z.string() })]).optional(),
       }),
     ])
     .optional(),
@@ -91,7 +93,7 @@ export function parseRegisterEndpointInput(value: unknown): RegisterEndpointInpu
     typeof (value as { payment?: unknown }).payment === 'object' &&
     (value as { payment: { method?: unknown } | null }).payment?.method === 'tempo-usd'
   ) {
-    throw new Error('payment method tempo-usd is no longer supported; use usdc-base')
+    throw new Error('payment method tempo-usd is no longer supported; use usdcbase')
   }
   const parsed = registerEndpointInputSchema.safeParse(value)
   if (!parsed.success) {
@@ -179,6 +181,39 @@ function normalizeEndpointPayment(
   }
 
   return normalizeUsdcBasePaymentInput(input.payment)
+}
+
+/**
+ * Sets or clears the Tempo offer on a stored endpoint (used by scripts/enable-tempo.ts; the
+ * gateway has no owner-authenticated update API). Touches only `payment.tempo` in the raw KV
+ * record, so encrypted upstream headers and counters are preserved. Writes only when `apply`.
+ */
+export async function updateEndpointTempoOffer(
+  kv: Pick<KVNamespace, 'get' | 'put'>,
+  id: string,
+  options: { apply: boolean; recipient: string | true | null },
+): Promise<{ after: unknown; before: unknown }> {
+  const raw = await kv.get(id)
+  if (!raw) throw new Error(`endpoint ${id} not found`)
+  const stored = JSON.parse(raw) as LegacyStoredEndpoint | StoredEndpoint
+  if (!('payment' in stored) || ![LEGACY_USDC_BASE_METHOD, 'usdcbase'].includes(stored.payment.method)) {
+    throw new Error(`endpoint ${id} does not have a usdcbase payment config`)
+  }
+  const { tempo: before, ...rest } = stored.payment
+  let payment: EndpointPaymentConfig
+  if (options.recipient === null) {
+    payment = rest
+  } else {
+    const recipient = options.recipient === true ? stored.payment.recipient : options.recipient
+    if (!isAddress(recipient, { strict: false })) {
+      throw new Error('tempo.recipient must be a valid EVM address')
+    }
+    payment = { ...rest, tempo: { recipient: getAddress(recipient) } }
+  }
+  if (options.apply) {
+    await kv.put(id, JSON.stringify({ ...stored, payment }))
+  }
+  return { after: payment.tempo, before }
 }
 
 export function createWalletOwner(payment: EndpointPaymentConfig): EndpointOwner {
@@ -282,11 +317,20 @@ export function validateDestinationWallet(value: string) {
   return getAddress(value)
 }
 
+/** Records written before the rename carry `usdc-base`; normalize on read without rewriting KV. */
+function normalizeStoredPayment(payment: EndpointPaymentConfig): EndpointPaymentConfig {
+  return (payment.method as string) === LEGACY_USDC_BASE_METHOD
+    ? { ...payment, method: 'usdcbase' }
+    : payment
+}
+
 async function hydrateEndpoint(
   env: Bindings,
   stored: LegacyStoredEndpoint | StoredEndpoint,
 ): Promise<PimpEndpoint> {
-  const payment = 'payment' in stored ? stored.payment : createDefaultUsdcBasePayment(stored.destinationWallet)
+  const payment = normalizeStoredPayment(
+    'payment' in stored ? stored.payment : createDefaultUsdcBasePayment(stored.destinationWallet),
+  )
   const owner = 'owner' in stored ? stored.owner : createWalletOwner(payment)
   return {
     callCount: stored.callCount,

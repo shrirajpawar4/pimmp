@@ -8,7 +8,7 @@ import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { createWalletOwner } from '../src/registry.js'
 
 describe('payment adapters', () => {
-  it('builds the current usdc-base request shape', () => {
+  it('builds the current usdcbase request shape', () => {
     const recipient = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
     const payment = createDefaultUsdcBasePayment(recipient)
     const endpoint = {

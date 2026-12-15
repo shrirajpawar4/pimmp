@@ -333,7 +333,7 @@ describe('index routing', () => {
         body: JSON.stringify({
           baseUrl: 'https://api.example.com/v1',
           payment: {
-            method: 'usdc-base',
+            method: 'usdcbase',
             recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
           },
           routePricesUsdc: {
@@ -395,7 +395,7 @@ describe('index routing', () => {
       payment: {
         chainId: 8453,
         currency: 'usdc',
-        method: 'usdc-base',
+        method: 'usdcbase',
         network: 'base',
         recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
         token: USDC_BASE_ADDRESS,
@@ -427,7 +427,7 @@ describe('index routing', () => {
     )
     assert.equal(response.status, 400)
     assert.deepEqual(await response.json(), {
-      error: 'payment method tempo-usd is no longer supported; use usdc-base',
+      error: 'payment method tempo-usd is no longer supported; use usdcbase',
     })
   })
 
