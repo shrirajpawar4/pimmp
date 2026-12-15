@@ -13,7 +13,7 @@ import {
   getTempoConfig,
   getTempoOfferRecipient,
 } from './payments/tempo.js'
-import { getChallenge, getRedis } from './replay.js'
+import { getChallenge, getChallengeTtlSeconds, getRedis } from './replay.js'
 import { createTempoReplayStore } from './tempo-store.js'
 import type { Bindings, MatchedRoute, PaymentCharge, PimpEndpoint } from './types.js'
 
@@ -23,6 +23,11 @@ export type PaymentRequestState = {
   txid?: string
   /** Set once mppx has broadcast and confirmed a Tempo charge for this request. */
   tempo?: { challengeId?: string; payer?: string; reference?: string }
+  /**
+   * True only when THIS request completed a new Tempo settlement. mppx answers a re-sent
+   * credential with the recovered receipt (200) without settling again; that must not deliver.
+   */
+  tempoSettledNow?: boolean
 }
 
 export type PaymentHandlerDeps = {
@@ -89,6 +94,9 @@ export function createPaymentHandler(
           onPaymentSuccess({ payer, reference }) {
             state.tempo = { ...state.tempo, payer, reference }
           },
+          onSettled() {
+            state.tempoSettledNow = true
+          },
         },
         recipient: tempoRecipient,
         store: createTempoReplayStore(getTempoRedis(env)),
@@ -112,14 +120,18 @@ export function createPaymentHandler(
     matchedRoute: MatchedRoute
     usdcBaseRequest: PaymentCharge
   }): { handler: (request: Request) => Promise<PaymentResult>; tempo: TempoOffer | null } {
+    // mppx's own expiry must equal the lifetime of our stored challenge state, otherwise a
+    // credential could be accepted by mppx after our state is gone (or the reverse).
+    const expires = new Date(Date.now() + getChallengeTtlSeconds(env) * 1000).toISOString()
+    const usdcBaseRequest = { ...parameters.usdcBaseRequest, expires } as PaymentCharge
     if (!tempoRecipient || !tempoConfig) {
-      return { handler: mppx.charge(parameters.usdcBaseRequest), tempo: null }
+      return { handler: mppx.charge(usdcBaseRequest), tempo: null }
     }
     const built = buildTempoCharge(endpoint, parameters.matchedRoute, tempoConfig, tempoRecipient)
     return {
       handler: mppx.compose(
-        ['usdcbase/charge', parameters.usdcBaseRequest],
-        ['tempo/charge', built.route],
+        ['usdcbase/charge', usdcBaseRequest],
+        ['tempo/charge', { ...built.route, expires }],
       ),
       tempo: { charge: built.charge, config: tempoConfig, route: built.route },
     }
@@ -128,14 +140,16 @@ export function createPaymentHandler(
   return { charge, state }
 }
 
-function getTempoRedis(env: Bindings) {
+/** @internal exported for tests. */
+export function getTempoRedis(env: Bindings) {
   const redis = getRedis(env)
   return {
     del: (...keys: string[]) => redis.del(...keys),
     eval: (script: string, keys: string[], args: string[]) => redis.eval(script, keys, args),
     get: (key: string) => redis.get(key),
-    set: (key: string, value: string, options?: { nx?: boolean; pxat?: number }) => {
+    set: (key: string, value: string, options?: { nx?: boolean; px?: number; pxat?: number }) => {
       if (options?.nx && options.pxat) return redis.set(key, value, { nx: true, pxat: options.pxat })
+      if (options?.px) return redis.set(key, value, { px: options.px })
       return redis.set(key, value)
     },
   }

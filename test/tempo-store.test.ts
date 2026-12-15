@@ -41,7 +41,10 @@ function createRedis() {
     },
     async set(key, value, options) {
       if (options?.nx && read(key) !== null) return null
-      data.set(key, { expiresAt: options?.pxat, value })
+      data.set(key, {
+        expiresAt: options?.px !== undefined ? Date.now() + options.px : options?.pxat,
+        value,
+      })
       return 'OK'
     },
   }
@@ -49,6 +52,17 @@ function createRedis() {
 }
 
 describe('tempo replay store', () => {
+  it('honors ttlMs on put and stays unexpiring without it', async () => {
+    const redis = createRedis()
+    const store = createTempoReplayStore(redis)
+    const before = Date.now()
+    await store.put('ttl' as never, { a: 1 } as never, { ttlMs: 60_000 } as never)
+    await store.put('forever' as never, { a: 1 } as never)
+    const expiresAt = redis.data.get('ttl')!.expiresAt!
+    assert.ok(expiresAt >= before + 60_000 && expiresAt <= Date.now() + 60_000)
+    assert.equal(redis.data.get('forever')!.expiresAt, undefined)
+  })
+
   it('round-trips values and deletes them', async () => {
     const store = createTempoReplayStore(createRedis())
     await store.put('k' as never, { a: 1 } as never)
@@ -111,5 +125,19 @@ describe('tempo replay store', () => {
     const result = await store.update('k' as never, (() => ({ op: 'noop', result: 'x' })) as never)
     assert.equal(result, 'x')
     assert.equal(redis.data.size, 0)
+  })
+})
+
+describe('tempo redis adapter over Upstash REST', () => {
+  it('sends PX for puts with ttlMs so the key really expires', async () => {
+    const { FakeRedis, createRedisEnv, installFetch } = await import('./helpers/fake-redis.js')
+    const { getTempoRedis } = await import('../src/mpp.js')
+    const fake = new FakeRedis()
+    installFetch(fake)
+    const store = createTempoReplayStore(getTempoRedis(createRedisEnv()))
+    const before = Date.now()
+    await store.put('settled' as never, { a: 1 } as never, { ttlMs: 90_000 } as never)
+    const expiresAt = fake.expiresAt('settled')!
+    assert.ok(expiresAt >= before + 90_000 && expiresAt <= Date.now() + 90_000)
   })
 })

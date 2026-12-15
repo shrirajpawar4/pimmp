@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { afterEach, describe, it, mock } from 'node:test'
-import { Challenge, Credential, Method, Receipt } from 'mppx'
+import { Challenge, Credential, Errors, Method, Receipt } from 'mppx'
 import { Methods as TempoMethods } from 'mppx/tempo'
 import { getAddress } from 'viem'
 import { ousd } from 'viem/tokens'
@@ -12,6 +12,7 @@ import {
   type TempoMethodFactory,
   buildTempoCharge,
   convertAtomicAmount,
+  createTempoServerMethod,
   getTempoConfig,
 } from '../src/payments/tempo.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
@@ -483,6 +484,106 @@ describe('tempo delivery', () => {
   })
 })
 
+describe('tempo replay protection', () => {
+  it('does not deliver a second time when the same credential is resent', async () => {
+    const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
+    const { upstreamCalls } = installFetch(redis, () => new Response('ok', { status: 200 }))
+    const endpoint = createEndpoint({ tempo: true })
+    const credential = await tempoCredential(env, endpoint)
+    const options = deps()
+
+    const first = await paid(env, endpoint, credential, options)
+    const second = await paid(env, endpoint, credential, options)
+
+    assert.equal(first.status, 200)
+    assert.equal(second.status, 409)
+    assert.deepEqual(await second.json(), { error: 'payment already used', payment: 'consumed' })
+    assert.equal(second.headers.get('x-pimpp-payment-status'), 'consumed')
+    assert.equal(Receipt.deserialize(second.headers.get('payment-receipt')!).reference, TEMPO_HASH)
+    assert.equal(upstreamCalls.length, 1)
+    assert.equal(redis.get('calls:ep1'), '1')
+  })
+
+  it('writes exactly one refund record when the 503 request is replayed', async () => {
+    const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
+    const { upstreamCalls } = installFetch(redis, () => new Response('down', { status: 503 }))
+    const endpoint = createEndpoint({ tempo: true })
+    const credential = await tempoCredential(env, endpoint)
+    const options = deps()
+
+    const first = await paid(env, endpoint, credential, options)
+    const second = await paid(env, endpoint, credential, options)
+
+    assert.equal(first.status, 503)
+    assert.equal(first.headers.get('x-pimpp-payment-status'), 'refund-owed')
+    assert.equal(second.status, 409)
+    assert.equal(upstreamCalls.length, 1)
+    assert.equal(redis.lists.get('pimpp:refunds:ep1')?.length, 1)
+  })
+})
+
+describe('tempo network error', () => {
+  it('releases a usdcbase payment on a network error when the endpoint also offers tempo', async () => {
+    const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
+    installFetch(redis, () => {
+      throw new Error('connection reset')
+    })
+    mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
+    const endpoint = createEndpoint({ tempo: true })
+    const challenges = Challenge.fromResponseList(await unpaid(env, endpoint, deps()))
+    const usdcChallenge = challenges.find((challenge) => challenge.method === 'usdcbase')!
+    const credential = Credential.serialize({ challenge: usdcChallenge, payload: { txid: TXID } })
+
+    const response = await paid(env, endpoint, credential, deps())
+
+    assert.equal(response.status, 502)
+    assert.equal((await response.json() as { payment: string }).payment, 'released')
+    assert.equal(response.headers.get('x-pimpp-payment-status'), 'released')
+    assert.equal(redis.get(`spent:${TXID}`), null)
+    assert.equal(redis.lists.get('pimpp:refunds:ep1'), undefined)
+  })
+})
+
+describe('challenge expiry and tempo modes', () => {
+  it('passes expires equal to the challenge TTL to both offers and stores state at least that long', async () => {
+    const { redis, env } = setup({ PIMP_CHALLENGE_TTL_SECONDS: '120', TEMPO_ENABLED: 'true' })
+    installFetch(redis)
+    const before = Date.now()
+    const response = await unpaid(env, createEndpoint({ tempo: true }))
+    const after = Date.now()
+    const challenges = Challenge.fromResponseList(response)
+    assert.deepEqual(challenges.map((challenge) => challenge.method), ['usdcbase', 'tempo'])
+    for (const challenge of challenges) {
+      const expires = Date.parse(challenge.expires!)
+      assert.ok(expires >= before + 120_000 && expires <= after + 120_000, `expires ${challenge.expires}`)
+      const stored = redis.expiresAt(`challenge:${challenge.id}`)!
+      assert.ok(stored >= expires, 'stored challenge state must outlive the mppx expiry')
+      assert.equal(storedState(redis, challenge.id).expiresAt, expires)
+    }
+  })
+
+  it('offers the tempo charge in pull mode only', async () => {
+    const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
+    installFetch(redis)
+    const challenges = Challenge.fromResponseList(await unpaid(env, createEndpoint({ tempo: true })))
+    const tempo = challenges.find((challenge) => challenge.method === 'tempo')!
+    const request = tempo.request as { methodDetails?: { supportedModes?: string[] } }
+    assert.deepEqual(request.methodDetails?.supportedModes, ['pull'])
+  })
+
+  it('rejects a push (hash) credential with the real mppx tempo method before any RPC', async () => {
+    const { redis, env } = setup({ TEMPO_ENABLED: 'true' })
+    const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
+    const endpoint = createEndpoint({ tempo: true })
+    const credential = await tempoCredential(env, endpoint)
+
+    const response = await paid(env, endpoint, credential, { createTempoMethod: createTempoServerMethod })
+
+    assert.notEqual(response.status, 200)
+    assert.equal(upstreamCalls.length, 0)
+  })
+})
+
 function setup(envOverrides: Partial<Bindings> = {}, _unused = false) {
   const redis = new FakeRedis()
   const env = createRedisEnv(envOverrides)
@@ -530,23 +631,40 @@ function storedState(redis: FakeRedis, challengeId: string) {
   return JSON.parse(raw) as ChallengeState
 }
 
-/** Stub for the real mppx tempo method so no test touches Tempo RPC. */
+/**
+ * Stub for the real mppx tempo method so no test touches Tempo RPC. It mimics mppx's behavior for
+ * a credential sent twice: the inner broadcast rejects the replay (CredentialReplayedError) and
+ * mppx itself then recovers the saved receipt and answers 200 (the recovery hook is registered
+ * under the same global symbol the real Charge uses).
+ */
 function deps(broadcasts: string[] = []) {
-  const createTempoMethod: TempoMethodFactory = ({ config, hooks, recipient }) =>
-    Method.toServer(TempoMethods.charge, {
+  const settled = new Map<string, Receipt.Receipt>()
+  const createTempoMethod: TempoMethodFactory = ({ config, hooks, recipient }) => {
+    const method = Method.toServer(TempoMethods.charge, {
       defaults: { currency: config.currency, decimals: config.decimals, recipient },
       async broadcast({ credential }) {
         await hooks.assertChallenge(credential.challenge.id)
+        if (settled.has(credential.challenge.id)) {
+          throw new Errors.CredentialReplayedError({ reason: 'Transaction hash has already been used' })
+        }
         broadcasts.push(credential.challenge.id)
         hooks.onPaymentSuccess({ payer: PAYER, reference: TEMPO_HASH })
-        return Receipt.from({
+        const receipt = Receipt.from({
           method: 'tempo',
           reference: TEMPO_HASH,
           status: 'success',
           timestamp: new Date().toISOString(),
         })
+        settled.set(credential.challenge.id, receipt)
+        hooks.onSettled()
+        return receipt
       },
+    })
+    return Object.assign(method, {
+      [Symbol.for('mppx.paymentReplay')]: async ({ credential }: { credential: Credential.Credential }) =>
+        settled.get(credential.challenge.id),
     }) as never
+  }
   return { createTempoMethod }
 }
 

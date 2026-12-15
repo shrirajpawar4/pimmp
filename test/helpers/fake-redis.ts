@@ -15,6 +15,11 @@ export class FakeRedis {
   /** Return true to make the request fail with HTTP 500. */
   fail?: (command: unknown[]) => boolean
 
+  /** Absolute expiry (epoch ms) of a key set with EX/PX/PXAT, or undefined if it has none. */
+  expiresAt(key: string) {
+    return this.store.get(key)?.expiresAt
+  }
+
   get(key: string) {
     const entry = this.store.get(key)
     if (!entry) return null
@@ -38,6 +43,7 @@ export class FakeRedis {
         const xx = flags.includes('xx')
         const exIndex = flags.indexOf('ex')
         const pxatIndex = flags.indexOf('pxat')
+        const pxIndex = flags.indexOf('px')
         const exists = this.get(key) !== null
         if ((nx && exists) || (xx && !exists)) return null
         this.store.set(key, {
@@ -45,9 +51,11 @@ export class FakeRedis {
           expiresAt:
             exIndex >= 0
               ? Date.now() + Number(args[2 + exIndex + 1]) * 1000
-              : pxatIndex >= 0
-                ? Number(args[2 + pxatIndex + 1])
-                : undefined,
+              : pxIndex >= 0
+                ? Date.now() + Number(args[2 + pxIndex + 1])
+                : pxatIndex >= 0
+                  ? Number(args[2 + pxatIndex + 1])
+                  : undefined,
         })
         return 'OK'
       }

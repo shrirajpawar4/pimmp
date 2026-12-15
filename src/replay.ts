@@ -16,9 +16,12 @@ export function getRedis(env: Bindings) {
   })
 }
 
+/** Stored state outlives the mppx challenge expiry (issued just before the write) by this much. */
+export const CHALLENGE_STORE_MARGIN_SECONDS = 30
+
 export async function storeChallenge(env: Bindings, challengeId: string, state: ChallengeState) {
   await getRedis(env).set(`challenge:${challengeId}`, state, {
-    ex: getChallengeTtlSeconds(env),
+    ex: getChallengeTtlSeconds(env) + CHALLENGE_STORE_MARGIN_SECONDS,
   })
 }
 
