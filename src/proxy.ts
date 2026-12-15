@@ -1,6 +1,7 @@
 import { Challenge, Receipt } from 'mppx'
 
 import { parseOptionalPositiveInteger } from './config.js'
+import { acceptLegacyUsdcBaseCredential } from './legacy-usdc-base.js'
 import { describeQuery, logError, logStage, logSuccess, logWarn, redactUrl } from './log.js'
 import { getPaymentAdapter } from './payments/index.js'
 import { matchRoutePrice, normalizeRoutePath, validateOriginUrl } from './registry.js'
@@ -23,7 +24,7 @@ import type {
   PaymentCharge,
   PimpEndpoint,
 } from './types.js'
-import { type PaymentHandlerDeps, createPaymentHandler } from './mpp.js'
+import { type PaymentHandlerDeps, type PaymentResult, createPaymentHandler } from './mpp.js'
 
 export const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000
 export const PAYMENT_STATUS_HEADER = 'x-pimpp-payment-status'
@@ -92,7 +93,15 @@ export async function handleProxyRequest(
   const chargeRequest = adapter.buildChargeRequest(endpoint, matchedRoute, env)
   const { charge, state } = createPaymentHandler(env, endpoint, url.host, deps)
   const { handler, tempo } = charge({ matchedRoute, usdcBaseRequest: chargeRequest })
-  const result = await handler(request)
+  // Transition shim (remove after 2027-01-31): credentials for challenges issued as `usdc-base`.
+  const legacy = await acceptLegacyUsdcBaseCredential(request, env, endpoint)
+  if (legacy) {
+    state.challengeId = legacy.challengeId
+    state.txid = legacy.txid
+  }
+  const result: PaymentResult = legacy
+    ? { status: 200, withReceipt: legacy.withReceipt }
+    : await handler(request)
 
   if (result.status === 402) {
     // mppx answers internal verification errors with a non-402 response (e.g. 500). There is no
@@ -161,8 +170,19 @@ export async function handleProxyRequest(
 
   const txid = state.txid
   const challengeId = state.challengeId
-  // usdcbase verification sets `state.txid`; otherwise mppx already settled a Tempo transfer.
-  const tempoPayment = txid === undefined && tempo ? state.tempo : undefined
+  // usdcbase verification sets `state.txid`; otherwise this is a Tempo credential mppx accepted.
+  const isTempoCredential = txid === undefined && tempo !== null
+  const tempoPayment = isTempoCredential ? (state.tempo ?? {}) : undefined
+  if (isTempoCredential && !state.tempoSettledNow) {
+    // mppx recovers the receipt of an already settled credential (GET / body-bound requests) and
+    // answers 200 although the inner broadcast rejected the replay. The payment was already
+    // delivered (or refund-recorded) by the request that settled it: never forward or refund again.
+    logWarn('REPLAY', `tempo credential already used id=${endpoint.id} challenge=${state.tempo?.challengeId ?? 'unknown'}`)
+    const consumed = jsonResponse({ error: 'payment already used', payment: 'consumed' }, 409, {
+      [PAYMENT_STATUS_HEADER]: 'consumed',
+    })
+    return result.withReceipt(consumed)
+  }
   const upstreamUrl = buildUpstreamUrl(endpoint.originUrl, suffix, url.searchParams, endpoint.upstreamQuery)
   logStage('PROXY', `forward id=${endpoint.id} upstream=${redactUrl(upstreamUrl)} query=${describeQuery(url.search)}`)
   // Held in a local that is read after the await so the timeout signal stays reachable.
@@ -201,7 +221,7 @@ export async function handleProxyRequest(
       'RESPONSE',
       `upstream failed id=${endpoint.id} timedOut=${signal.aborted} error=${formatError(error)}`,
     )
-    if (tempo) {
+    if (tempoPayment !== undefined) {
       return refundOwed(
         jsonResponse(
           { error: 'upstream unavailable', payment: 'refund-owed' },

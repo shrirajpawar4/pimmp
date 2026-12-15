@@ -7,7 +7,7 @@ import { resolvePaymentVerification, validateAndConsumePayment } from '../src/pa
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { getPaymentAdapter, usdcBaseAdapter } from '../src/payments/index.js'
 import { createWalletOwner } from '../src/registry.js'
-import { claimTxid, DEFAULT_SPENT_TTL_SECONDS, storeChallenge } from '../src/replay.js'
+import { CHALLENGE_STORE_MARGIN_SECONDS, claimTxid, DEFAULT_SPENT_TTL_SECONDS, storeChallenge } from '../src/replay.js'
 import type { Bindings, ChallengeState, LegacyChallengeState, PimpEndpoint } from '../src/types.js'
 
 const originalFetch = globalThis.fetch
@@ -279,7 +279,7 @@ describe('storeChallenge', () => {
     assert.equal(redis.commands.length, 1)
     assert.equal(redis.commands[0][0][0], 'set')
     assert.equal(redis.commands[0][0][1], 'challenge:challenge-1')
-    assert.deepEqual(redis.commands[0][0].slice(-2), ['ex', 123])
+    assert.deepEqual(redis.commands[0][0].slice(-2), ['ex', 123 + CHALLENGE_STORE_MARGIN_SECONDS])
   })
 })
 

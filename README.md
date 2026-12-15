@@ -105,9 +105,13 @@ For a network error or timeout the response is the usual `502 {"error":"upstream
 {"at":"2026-12-13T10:00:00.000Z","challengeId":"...","route":"/search","amountAtomic":"10000","currency":"0x20c0...74BE","recipient":"0x...","payer":"0x...","reference":"0x<tx hash>","upstreamStatus":503}
 ```
 
+The Tempo offer is **pull mode only** (`supportedModes: ["pull"]`): the payer signs a transaction and the gateway broadcasts it after checking the stored challenge, so funds never move for a credential the gateway would reject. Hash (push) credentials are refused. Resending a Tempo credential that already settled never delivers or refunds twice: mppx recovers the receipt, and the gateway answers `409 {"error":"payment already used","payment":"consumed"}` with `x-pimpp-payment-status: consumed` and the original receipt. Challenge `expires` equals `PIMP_CHALLENGE_TTL_SECONDS`.
+
 Read them with `redis-cli LRANGE pimpp:refunds:<endpointId> 0 -1` (or the Upstash console / REST `LRANGE`). There is no owner-authenticated read API yet, so they are not exposed over HTTP.
 
 Test the Tempo flow against Moderato testnet with `E2E_TEMPO_PRIVATE_KEY=0x... npx tsx scripts/e2e-tempo.ts <endpoint url> testnet`, and `usdcbase` (real Base USDC) with `scripts/e2e-usdc-base.ts` or `pimpp request`.
+
+Transition: credentials answering challenges issued before the `usdc-base` to `usdcbase` rename are still accepted through `src/legacy-usdc-base.ts` (stored-challenge verification); remove it after 2027-01-31.
 
 Supported today: `usdcbase` on Base mainnet (chain id 8453), one-shot charges. Planned or not supported: MPP sessions, streaming, vouchers, endpoint update/delete and owner authentication.
 

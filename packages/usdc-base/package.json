@@ -1,6 +1,6 @@
 {
   "name": "@pimpp/usdc-base",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MPP payment method for USDC on Base, built for pimpp and compatible clients.",
   "license": "MIT",
   "type": "module",

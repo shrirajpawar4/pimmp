@@ -5,7 +5,11 @@ export type ReplayRedis = {
   del(...keys: string[]): Promise<unknown>
   eval(script: string, keys: string[], args: string[]): Promise<unknown>
   get(key: string): Promise<unknown>
-  set(key: string, value: string, options?: { nx?: boolean; pxat?: number }): Promise<unknown>
+  set(
+    key: string,
+    value: string,
+    options?: { nx?: boolean; px?: number; pxat?: number },
+  ): Promise<unknown>
 }
 
 // Values are stored with a non-JSON prefix so the Upstash client never auto-parses them and
@@ -23,7 +27,7 @@ end
 if ARGV[3] == 'del' then
   redis.call('DEL', KEYS[1])
 else
-  redis.call('SET', KEYS[1], ARGV[4])
+  redis.call('SET', KEYS[1], ARGV[4], 'KEEPTTL')
 end
 return 1
 `
@@ -52,7 +56,7 @@ function decode(raw: unknown) {
  * Atomic mppx replay store on Upstash Redis. mppx's `Store.upstash` only reports atomic support
  * when the client has an `update` method, which `@upstash/redis` does not, so the atomic
  * primitives are built here: `tryClaim` is a single `SET NX PXAT` and `update` is a Lua
- * compare-and-swap retried against fresh reads.
+ * compare-and-swap retried against fresh reads (it keeps the key's existing TTL via KEEPTTL).
  */
 export function createTempoReplayStore(redis: ReplayRedis, keyPrefix = '') {
   return Store.from(
@@ -60,8 +64,14 @@ export function createTempoReplayStore(redis: ReplayRedis, keyPrefix = '') {
       async get(key: string) {
         return decode(await redis.get(key)) as never
       },
-      async put(key: string, value: unknown) {
-        await redis.set(key, encode(value))
+      async put(key: string, value: unknown, options?: { ttlMs?: number }) {
+        const ttlMs = options?.ttlMs
+        // Without the TTL, settled-receipt markers (and anything else put with `ttlMs`) would live forever.
+        if (ttlMs !== undefined && Number.isFinite(ttlMs) && ttlMs > 0) {
+          await redis.set(key, encode(value), { px: Math.ceil(ttlMs) })
+        } else {
+          await redis.set(key, encode(value))
+        }
       },
       async delete(key: string) {
         await redis.del(key)

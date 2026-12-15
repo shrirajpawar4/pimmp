@@ -33,12 +33,24 @@ export type TempoRouteOptions = {
   amount: string
   description: string
   recipient: string
+  /**
+   * Pull mode only: the payer signs a transaction and mppx broadcasts it after our challenge
+   * check. Push (hash) credentials mean funds already moved before the gateway can reject them,
+   * which would strand a payment if challenge state were missing. Visa CLI sends pull credentials.
+   */
+  supportedModes: ('pull' | 'push')[]
 }
 
 export type TempoMethodHooks = {
   /** Throws to reject a credential before anything is broadcast. */
   assertChallenge(challengeId: string): Promise<void>
   onPaymentSuccess(info: { payer?: string; reference: string }): void
+  /**
+   * Called only when this request's broadcast/verify completed a NEW settlement. mppx also
+   * answers a re-sent credential with the recovered receipt (HTTP 200) although the inner
+   * broadcast rejected the replay; that case never reaches this hook.
+   */
+  onSettled(): void
 }
 
 export type TempoMethodFactory = (parameters: {
@@ -119,6 +131,7 @@ export function buildTempoCharge(
       amount: formatUnits(amountAtomic, config.decimals),
       description,
       recipient: checksummed,
+      supportedModes: ['pull'],
     },
   }
 }
@@ -157,7 +170,9 @@ export const createTempoServerMethod: TempoMethodFactory = ({ config, hooks, rec
     async broadcast(parameters: Parameters<typeof broadcast>[0]) {
       // Fail closed before any funds move: the challenge must be one this gateway issued and stored.
       await hooks.assertChallenge(parameters.credential.challenge.id)
-      return broadcast(parameters)
+      const receipt = await broadcast(parameters)
+      hooks.onSettled()
+      return receipt
     },
   } as Method.AnyServer
 }
