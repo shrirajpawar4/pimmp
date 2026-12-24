@@ -4,6 +4,7 @@ import { z } from 'zod'
 
 import { parseOptionalIntegerInRange } from './config.js'
 import { decryptMap, encryptMap } from './crypto.js'
+import { DEFAULT_ROUTE_PATH, MAX_ROUTE_PATH_LENGTH, normalizeRoutePath } from './routes.js'
 import { createDefaultUsdcBasePayment } from './payments/usdc-base.js'
 import { normalizeUsdcBasePaymentInput } from './payments/usdc-base.js'
 import {
@@ -19,10 +20,11 @@ import {
   type StoredEndpoint,
 } from './types.js'
 
+export { MAX_ROUTE_PATH_LENGTH, matchRoutePrice, normalizeRoutePath } from './routes.js'
+
 const MIN_PRICE_ATOMIC = 1_000n
 const MAX_PRICE_ATOMIC = 100_000_000n
 const DEFAULT_ENDPOINT_ID_LENGTH = 10
-const DEFAULT_ROUTE_PATH = '/'
 const SELF_HOSTS = ['pimpp.dev', 'www.pimpp.dev']
 const BLOCKED_HOST_NAMES = new Set(['localhost', 'metadata.google.internal'])
 const BLOCKED_HOST_SUFFIXES = [
@@ -38,7 +40,6 @@ const BLOCKED_HOST_SUFFIXES = [
   'lvh.me',
 ]
 export const MAX_ROUTE_PRICES = 100
-export const MAX_ROUTE_PATH_LENGTH = 512
 export const MAX_REGISTER_BODY_BYTES = 64 * 1024
 const MAX_UPSTREAM_HEADERS = 20
 const MAX_UPSTREAM_HEADER_VALUE_BYTES = 8 * 1024
@@ -231,23 +232,6 @@ export async function getEndpoint(env: Bindings, id: string): Promise<PimpEndpoi
   return hydrateEndpoint(env, stored)
 }
 
-export function matchRoutePrice(endpoint: PimpEndpoint, path: string): MatchedRoute | null {
-  const normalizedPath = normalizeRoutePath(path)
-  if (endpoint.routePricesAtomic && Object.keys(endpoint.routePricesAtomic).length > 0) {
-    const priceAtomic = endpoint.routePricesAtomic[normalizedPath]
-    if (!priceAtomic) return null
-    return {
-      path: normalizedPath,
-      priceAtomic,
-    }
-  }
-  if (!endpoint.priceAtomic) return null
-  return {
-    path: DEFAULT_ROUTE_PATH,
-    priceAtomic: endpoint.priceAtomic,
-  }
-}
-
 export function validateOriginUrl(value: string, options: { selfHosts?: string[] } = {}) {
   let url: URL
   try {
@@ -287,27 +271,6 @@ export function normalizePrice(
     throw new Error(`priceUsdc must be between ${bounds.minUsdc} and ${bounds.maxUsdc}`)
   }
   return atomic.toString()
-}
-
-export function normalizeRoutePath(value: string) {
-  if (!value) {
-    throw new Error('route path must not be empty')
-  }
-  if (value.length > MAX_ROUTE_PATH_LENGTH) {
-    throw new Error(`route path must be at most ${MAX_ROUTE_PATH_LENGTH} characters`)
-  }
-  if (value.includes('?') || value.includes('#')) {
-    throw new Error('route path must not include query strings or fragments')
-  }
-  const trimmed = value.trim()
-  if (!trimmed) {
-    throw new Error('route path must not be empty')
-  }
-  const normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
-  if (normalized !== '/' && normalized.endsWith('/')) {
-    return normalized.slice(0, -1)
-  }
-  return normalized
 }
 
 export function validateDestinationWallet(value: string) {

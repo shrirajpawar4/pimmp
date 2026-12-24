@@ -13,9 +13,11 @@ import {
   getTempoConfig,
   getTempoOfferRecipient,
 } from './payments/tempo.js'
-import { getChallenge, getChallengeTtlSeconds, getRedis } from './replay.js'
-import { createTempoReplayStore } from './tempo-store.js'
+import { getChallenge, getChallengeTtlSeconds } from './replay.js'
+import { createTempoReplayStore, getTempoRedis } from './tempo-store.js'
 import type { Bindings, MatchedRoute, PaymentCharge, PimpEndpoint } from './types.js'
+
+export { getTempoRedis } from './tempo-store.js'
 
 export type PaymentRequestState = {
   /** Set to the normalized (lowercase) txid once verification succeeded and the txid was claimed. */
@@ -138,21 +140,6 @@ export function createPaymentHandler(
   }
 
   return { charge, state }
-}
-
-/** @internal exported for tests. */
-export function getTempoRedis(env: Bindings) {
-  const redis = getRedis(env)
-  return {
-    del: (...keys: string[]) => redis.del(...keys),
-    eval: (script: string, keys: string[], args: string[]) => redis.eval(script, keys, args),
-    get: (key: string) => redis.get(key),
-    set: (key: string, value: string, options?: { nx?: boolean; px?: number; pxat?: number }) => {
-      if (options?.nx && options.pxat) return redis.set(key, value, { nx: true, pxat: options.pxat })
-      if (options?.px) return redis.set(key, value, { px: options.px })
-      return redis.set(key, value)
-    },
-  }
 }
 
 const MIN_SECRET_BYTES = 32

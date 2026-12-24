@@ -4,7 +4,7 @@ import { parseOptionalPositiveInteger } from './config.js'
 import { acceptLegacyUsdcBaseCredential } from './legacy-usdc-base.js'
 import { describeQuery, logError, logStage, logSuccess, logWarn, redactUrl } from './log.js'
 import { getPaymentAdapter } from './payments/index.js'
-import { matchRoutePrice, normalizeRoutePath, validateOriginUrl } from './registry.js'
+import { validateOriginUrl } from './registry.js'
 import {
   checkRateLimit,
   finalizeTxid,
@@ -24,6 +24,7 @@ import type {
   PaymentCharge,
   PimpEndpoint,
 } from './types.js'
+import { matchRoutePrice, normalizeRoutePath } from './routes.js'
 import { type PaymentHandlerDeps, type PaymentResult, createPaymentHandler } from './mpp.js'
 
 export const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000

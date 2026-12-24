@@ -1,6 +1,6 @@
 import { logError, logStage, logSuccess, logWarn } from './log.js'
 import { getPaymentAdapter } from './payments/index.js'
-import { matchRoutePrice } from './registry.js'
+import { matchRoutePrice } from './routes.js'
 import { claimTxid, getChallenge, getChallengeTtlSeconds, isSpent } from './replay.js'
 import {
   LEGACY_USDC_BASE_METHOD,
