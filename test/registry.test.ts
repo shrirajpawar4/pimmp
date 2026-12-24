@@ -97,7 +97,7 @@ describe('registry validation', () => {
           id: 'endpoint-1',
           originUrl: 'https://api.example.com',
           owner: createWalletOwner(payment),
-          payment,
+          payments: [payment],
           routePricesAtomic: {
             '/search': '10000',
             '/summarize': '20000',
@@ -118,7 +118,7 @@ describe('registry validation', () => {
           id: 'endpoint-2',
           originUrl: 'https://api.example.com',
           owner: createWalletOwner(payment),
-          payment,
+          payments: [payment],
           priceAtomic: '5000',
           upstreamHeaders: {},
           upstreamQuery: {},
@@ -136,7 +136,7 @@ describe('registry validation', () => {
           id: 'endpoint-3',
           originUrl: 'https://api.example.com',
           owner: createWalletOwner(payment),
-          payment,
+          payments: [payment],
           routePricesAtomic: {
             '/search': '10000',
           },
@@ -158,7 +158,7 @@ describe('registry validation', () => {
         createdAt: 1,
         id: 'endpoint-1',
         originUrl: 'https://api.example.com',
-        payment,
+        payments: [payment],
         routePricesAtomic: {
           '/search': '10000',
         },

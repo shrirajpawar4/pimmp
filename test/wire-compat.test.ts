@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { Challenge } from 'mppx'
+import { Mppx } from 'mppx/server'
 import { getAddress } from 'viem'
 
 import app from '../src/index.js'
-import { parseRegisterEndpointInput, registerEndpoint } from '../src/registry.js'
+import { resolveChallengeSecret } from '../src/mpp.js'
+import { usdcBaseAdapter } from '../src/payments/index.js'
+import { getEndpoint, parseRegisterEndpointInput, registerEndpoint } from '../src/registry.js'
 import type { Bindings } from '../src/types.js'
 import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
 
@@ -102,6 +105,36 @@ describe('wire compatibility baseline', () => {
     const optedIn = await seeded({}, { tempo: true })
     const b = summarize(await unpaid(optedIn.env, optedIn.redis), ['usdcbase'])
     assert.deepEqual(b, a)
+  })
+
+  it('single active entry uses the per-method handler, not compose', async () => {
+    // compose() rebuilds the 402 (fresh headers, merged body); a single entry must keep the
+    // handler mppx builds for `charge` (see mppx Mppx.js composeHandlers).
+    const { env, redis, id } = await seeded({ TEMPO_ENABLED: 'true' })
+    const response = await unpaid(env, redis)
+    const endpoint = (await getEndpoint(env, id))!
+    const entry = endpoint.payments[0]!
+    const mppx = Mppx.create({
+      methods: [usdcBaseAdapter.createServerMethod({ deps: {}, endpoint, entry, env, state: {} })] as never,
+      realm: 'pimpp.test',
+      secretKey: resolveChallengeSecret(env.PIMP_SECRET),
+    }) as unknown as { charge(options: unknown): (request: Request) => Promise<{ challenge: Response }> }
+    const offer = usdcBaseAdapter.buildOffer({
+      endpoint,
+      entry,
+      env,
+      matchedRoute: { path: '/search', priceAtomic: '10000' },
+    })
+    const expires = new Date(Date.now() + 300 * 1000).toISOString()
+    const baseline = (await mppx.charge({ ...offer.mppxRequest, expires })(new Request(`https://pimpp.test/p/${id}/search`))).challenge
+
+    assert.equal(response.status, 402)
+    assert.deepEqual(summarize(response, ['usdcbase']), summarize(baseline, ['usdcbase']))
+    const strip = async (r: Response) => {
+      const { challengeId: _id, ...body } = JSON.parse(await r.clone().text())
+      return body
+    }
+    assert.deepEqual(await strip(response), await strip(baseline))
   })
 
   it('/.well-known/payment exact JSON text, tempo off', async () => {

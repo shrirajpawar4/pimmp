@@ -3,7 +3,12 @@ import { Store, tempo } from 'mppx/server'
 import { createClient, formatUnits, getAddress, http, isAddress } from 'viem'
 import { tempo as tempoMainnetChain, tempoModerato as tempoTestnetChain } from 'viem/chains'
 
+import { z } from 'zod'
+
+import { getChallenge } from '../replay.js'
+import { createTempoReplayStore, getTempoRedis } from '../tempo-store.js'
 import type { Bindings, MatchedRoute, PaymentCharge, PimpEndpoint } from '../types.js'
+import { type PaymentMethodAdapter, assertEntry } from './types.js'
 
 /**
  * Optional Tempo `charge` offer served next to usdcbase. This is the standard mppx `tempo`
@@ -88,15 +93,6 @@ export function getTempoConfig(
   }
 }
 
-/** Tempo is offered only when globally enabled and the endpoint opted in. */
-export function getTempoOfferRecipient(
-  env: Pick<Bindings, 'TEMPO_ENABLED'>,
-  endpoint: Pick<PimpEndpoint, 'payment'>,
-) {
-  if (!isTempoEnabled(env)) return null
-  return endpoint.payment.tempo?.recipient ?? null
-}
-
 /** Rescales an atomic amount between decimal precisions, refusing to lose value. */
 export function convertAtomicAmount(amountAtomic: string, fromDecimals: number, toDecimals: number) {
   const value = BigInt(amountAtomic)
@@ -175,4 +171,75 @@ export const createTempoServerMethod: TempoMethodFactory = ({ config, hooks, rec
       return receipt
     },
   } as Method.AnyServer
+}
+
+export const tempoAdapter: PaymentMethodAdapter<'tempo'> = {
+  method: 'tempo',
+  intent: 'charge',
+  undelivered: 'refund',
+  isEnabled: isTempoEnabled,
+  discovery(env) {
+    const config = getTempoConfig(env)
+    return {
+      intent: 'charge',
+      method: 'tempo',
+      network: config.network,
+      chainId: config.chainId,
+      currency: config.currency,
+      optIn: true,
+    }
+  },
+  registration: {
+    inputSchema: z.object({
+      method: z.literal('tempo'),
+      recipient: z.string().optional(),
+    }),
+    normalize(input, { defaultRecipient }) {
+      if (input.method !== 'tempo') {
+        throw new Error(`expected tempo payment input, got ${input.method}`)
+      }
+      const recipient = input.recipient ?? defaultRecipient
+      if (!isValidTempoRecipient(recipient)) {
+        throw new Error('tempo.recipient must be a valid EVM address')
+      }
+      return { method: 'tempo', recipient: getAddress(recipient) }
+    },
+  },
+  buildOffer({ endpoint, entry, env, matchedRoute }) {
+    assertEntry(entry, 'tempo')
+    const built = buildTempoCharge(endpoint, matchedRoute, getTempoConfig(env), entry.recipient)
+    return { method: 'tempo', intent: 'charge', mppxRequest: built.route, storedCharge: built.charge }
+  },
+  createServerMethod({ deps, endpoint, entry, env, state }) {
+    assertEntry(entry, 'tempo')
+    return (deps.createTempoMethod ?? createTempoServerMethod)({
+      config: getTempoConfig(env),
+      hooks: {
+        async assertChallenge(challengeId) {
+          const challenge = await getChallenge(env, challengeId)
+          if (
+            !challenge ||
+            !('paymentMethod' in challenge) ||
+            challenge.paymentMethod !== 'tempo' ||
+            challenge.endpointId !== endpoint.id ||
+            challenge.expiresAt < Date.now()
+          ) {
+            throw new Error('challenge not found, expired or not a tempo challenge')
+          }
+          state.verifiedMethod = 'tempo'
+          state.challengeId = challengeId
+        },
+        onPaymentSuccess({ payer, reference }) {
+          state.payer = payer
+          state.reference = reference
+        },
+        onSettled() {
+          state.settledNow = true
+        },
+      },
+      recipient: entry.recipient,
+      store: createTempoReplayStore(getTempoRedis(env)),
+    })
+  },
+  isRecoveredReplay: (state) => state.settledNow !== true,
 }

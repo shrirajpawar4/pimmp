@@ -6,41 +6,142 @@ import {
   usdcBaseRequestSchema,
   verifyTransferWithRpc,
 } from '@pimpp/usdc-base'
+import type { Method } from 'mppx'
 import { getAddress, isAddressEqual } from 'viem'
+import { z } from 'zod'
 
 import { parseOptionalPositiveInteger } from '../config.js'
-import type { Bindings, PaymentCharge, PimpEndpoint, RegisterEndpointPaymentInput } from '../types.js'
-import type { PaymentMethodAdapter } from './types.js'
-import { isValidTempoRecipient } from './tempo.js'
+import { validateAndConsumePayment } from '../payment.js'
+import { finalizeTxid, releaseTxid } from '../replay.js'
+import type {
+  Bindings,
+  MatchedRoute,
+  PaymentCharge,
+  UsdcBasePaymentEntry,
+} from '../types.js'
+import { type TxidPaymentAdapter, assertEntry } from './types.js'
 
-export const usdcBaseAdapter: PaymentMethodAdapter = {
+function buildUsdcBaseCharge(
+  endpointId: string,
+  entry: UsdcBasePaymentEntry,
+  matchedRoute: MatchedRoute,
+  env?: Pick<Bindings, 'USDC_BASE_REFERENCE_MODE'>,
+): PaymentCharge {
+  return {
+    amount: matchedRoute.priceAtomic,
+    currency: entry.currency,
+    recipient: entry.recipient,
+    description: `Proxy access for ${endpointId}${matchedRoute.path}`,
+    methodDetails: {
+      chainId: entry.chainId,
+      network: entry.network,
+      token: entry.token,
+      ...(env && getUsdcReferenceMode(env) === 'required'
+        ? { referenceStrategy: USDC_REFERENCE_STRATEGY }
+        : {}),
+    },
+  }
+}
+
+export const usdcBaseAdapter: TxidPaymentAdapter<'usdcbase'> = {
   method: 'usdcbase',
-  createServerMethod(env, verifyTransfer) {
+  intent: 'charge',
+  undelivered: 'release',
+  isEnabled: () => true,
+  discovery: () => ({
+    intent: 'charge',
+    method: 'usdcbase',
+    network: 'base',
+    chainId: USDC_BASE_CHAIN_ID,
+    token: USDC_BASE_ADDRESS,
+  }),
+  registration: {
+    inputSchema: z.object({
+      method: z.enum(['usdcbase', 'usdc-base']),
+      recipient: z.string(),
+      chainId: z.number().optional(),
+      network: z.string().optional(),
+      token: z.string().optional(),
+    }),
+    normalize(input) {
+      if (input.method !== 'usdcbase' && input.method !== 'usdc-base') {
+        throw new Error(`expected usdcbase payment input, got ${input.method}`)
+      }
+      if (input.network && input.network !== 'base') {
+        throw new Error('usdcbase network must be base')
+      }
+      if (input.chainId && input.chainId !== USDC_BASE_CHAIN_ID) {
+        throw new Error(`usdcbase chainId must be ${USDC_BASE_CHAIN_ID}`)
+      }
+      if (input.token && !addressesMatch(input.token, USDC_BASE_ADDRESS)) {
+        throw new Error(`usdcbase token must be ${USDC_BASE_ADDRESS}`)
+      }
+      return createDefaultUsdcBasePayment(input.recipient)
+    },
+  },
+  createServerMethod({ endpoint, env, state }) {
     return usdcBase({
       confirmationBlocks: getUsdcConfirmationBlocks(env),
       confirmationPollAttempts: getUsdcConfirmationPollAttempts(env),
       confirmationPollIntervalMs: getUsdcConfirmationPollIntervalMs(env),
       rpcUrl: env.BASE_RPC_URL,
-      verifyTransfer,
-    })
+      verifyTransfer: async ({ challengeId, txid }) => {
+        const result = await validateAndConsumePayment({
+          adapter: usdcBaseAdapter,
+          challengeId,
+          endpoint,
+          env,
+          txid,
+        })
+        if (!result.valid) {
+          return { txid, valid: false }
+        }
+        state.verifiedMethod = 'usdcbase'
+        state.challengeId = challengeId
+        state.txid = result.txid
+        return { txid: result.txid, valid: true }
+      },
+    }) as Method.AnyServer
+  },
+  buildOffer({ endpoint, entry, env, matchedRoute }) {
+    assertEntry(entry, 'usdcbase')
+    const charge = buildUsdcBaseCharge(endpoint.id, entry, matchedRoute, env)
+    return {
+      method: 'usdcbase',
+      intent: 'charge',
+      mppxRequest: charge,
+      storedCharge: usdcBaseAdapter.serializeChargeRequest(charge),
+    }
+  },
+  async releaseClaim(env, state) {
+    if (state.txid && state.challengeId) {
+      await releaseTxid(env, state.txid, state.challengeId)
+    }
+  },
+  async finalizeClaim(env, state) {
+    if (state.txid) {
+      await finalizeTxid(env, state.txid)
+    }
   },
   buildChargeRequest(endpoint, matchedRoute, env) {
-    if (endpoint.payment.method !== 'usdcbase') {
-      throw new Error(`Unsupported payment method: ${endpoint.payment.method}`)
+    const entry = endpoint.payments.find((candidate) => candidate.method === 'usdcbase')
+    if (!entry) {
+      throw new Error('endpoint has no usdcbase payment entry')
     }
-
+    return buildUsdcBaseCharge(endpoint.id, entry, matchedRoute, env)
+  },
+  storedChargeFromLegacyState(challenge, endpoint) {
+    const entry = endpoint.payments.find((candidate) => candidate.method === 'usdcbase')
+    if (!entry) return null
     return {
-      amount: matchedRoute.priceAtomic,
-      currency: endpoint.payment.currency,
-      recipient: endpoint.payment.recipient,
-      description: `Proxy access for ${endpoint.id}${matchedRoute.path}`,
+      amount: challenge.expectedAmount,
+      currency: 'usdc',
+      recipient: challenge.expectedRecipient,
+      description: `Proxy access for ${endpoint.id}${challenge.routePath}`,
       methodDetails: {
-        chainId: endpoint.payment.chainId,
-        network: endpoint.payment.network,
-        token: endpoint.payment.token,
-        ...(env && getUsdcReferenceMode(env) === 'required'
-          ? { referenceStrategy: USDC_REFERENCE_STRATEGY }
-          : {}),
+        chainId: entry.chainId,
+        network: entry.network,
+        token: entry.token,
       },
     }
   },
@@ -100,7 +201,7 @@ export const usdcBaseAdapter: PaymentMethodAdapter = {
   },
 }
 
-export function createDefaultUsdcBasePayment(recipient: string): PimpEndpoint['payment'] {
+export function createDefaultUsdcBasePayment(recipient: string): UsdcBasePaymentEntry {
   return {
     method: 'usdcbase',
     recipient: getAddress(recipient),
@@ -109,28 +210,6 @@ export function createDefaultUsdcBasePayment(recipient: string): PimpEndpoint['p
     chainId: USDC_BASE_CHAIN_ID,
     token: USDC_BASE_ADDRESS,
   }
-}
-
-export function normalizeUsdcBasePaymentInput(
-  payment: RegisterEndpointPaymentInput,
-) {
-  if (payment.network && payment.network !== 'base') {
-    throw new Error('usdcbase network must be base')
-  }
-  if (payment.chainId && payment.chainId !== USDC_BASE_CHAIN_ID) {
-    throw new Error(`usdcbase chainId must be ${USDC_BASE_CHAIN_ID}`)
-  }
-  if (payment.token && !addressesMatch(payment.token, USDC_BASE_ADDRESS)) {
-    throw new Error(`usdcbase token must be ${USDC_BASE_ADDRESS}`)
-  }
-
-  const normalized = createDefaultUsdcBasePayment(payment.recipient)
-  if (payment.tempo === undefined) return normalized
-  const tempoRecipient = payment.tempo === true ? normalized.recipient : payment.tempo.recipient
-  if (!isValidTempoRecipient(tempoRecipient)) {
-    throw new Error('tempo.recipient must be a valid EVM address')
-  }
-  return { ...normalized, tempo: { recipient: getAddress(tempoRecipient) } }
 }
 
 export function getUsdcReferenceMode(env: Pick<Bindings, 'USDC_BASE_REFERENCE_MODE'>) {

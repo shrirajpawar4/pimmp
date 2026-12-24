@@ -3,7 +3,7 @@ import { afterEach, describe, it, mock } from 'node:test'
 import { getAddress } from 'viem'
 
 import { resolvePaymentVerification, validateAndConsumePayment } from '../src/payment.js'
-import { getPaymentAdapter, usdcBaseAdapter } from '../src/payments/index.js'
+import { getPaymentEntry, usdcBaseAdapter } from '../src/payments/index.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { createWalletOwner } from '../src/registry.js'
 import { finalizeTxid, releaseTxid } from '../src/replay.js'
@@ -164,7 +164,7 @@ describe('challenge binding', () => {
       challenge: {
         endpointId: endpoint.id,
         expectedAmount: '10000',
-        expectedRecipient: endpoint.payment.recipient,
+        expectedRecipient: getPaymentEntry(endpoint, 'usdcbase')!.recipient,
         expiresAt: 400_000,
         routePath: '/search',
       },
@@ -227,7 +227,7 @@ function createEndpoint(overrides: Partial<PimpEndpoint> = {}): PimpEndpoint {
     id: 'endpoint-1',
     originUrl: 'https://api.example.com',
     owner: createWalletOwner(payment),
-    payment,
+    payments: [payment],
     routePricesAtomic: { '/search': '10000' },
     upstreamHeaders: {},
     upstreamQuery: {},
@@ -239,14 +239,14 @@ function createChallenge(
   endpoint: PimpEndpoint,
   overrides: Partial<ChallengeState> = {},
 ): ChallengeState {
-  const adapter = getPaymentAdapter(endpoint.payment.method)
+  const adapter = usdcBaseAdapter
   const route = endpoint.routePricesAtomic?.['/search'] ?? '10000'
   return {
     endpointId: endpoint.id,
     expiresAt: 5_000,
     issuedAt: 1_000,
     routePath: '/search',
-    paymentMethod: endpoint.payment.method,
+    paymentMethod: 'usdcbase',
     chargeRequest: adapter.serializeChargeRequest(
       adapter.buildChargeRequest(endpoint, { path: '/search', priceAtomic: route }),
     ),

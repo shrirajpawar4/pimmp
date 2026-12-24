@@ -24,7 +24,7 @@ import {
   registerEndpoint,
   updateEndpointTempoOffer,
 } from '../src/registry.js'
-import type { Bindings, ChallengeState, PimpEndpoint } from '../src/types.js'
+import type { Bindings, ChallengeState, PimpEndpoint, StoredEndpoint } from '../src/types.js'
 import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
 
 const originalFetch = globalThis.fetch
@@ -85,8 +85,8 @@ describe('tempo registration', () => {
       payment: { method: 'usdcbase', recipient: RECIPIENT, tempo: true },
     })
     const registered = await registerEndpoint(env, 'https://pimpp.dev/register', input)
-    const stored = JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint
-    assert.deepEqual(stored.payment.tempo, { recipient: RECIPIENT })
+    const stored = JSON.parse(env.stored.get(registered.id)!) as StoredEndpoint
+    assert.deepEqual(stored.payment!.tempo, { recipient: RECIPIENT })
   })
 
   it('accepts an explicit tempo recipient', async () => {
@@ -96,8 +96,8 @@ describe('tempo registration', () => {
       payment: { method: 'usdcbase', recipient: RECIPIENT, tempo: { recipient: TEMPO_RECIPIENT } },
     })
     const registered = await registerEndpoint(env, 'https://pimpp.dev/register', input)
-    const stored = JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint
-    assert.deepEqual(stored.payment.tempo, { recipient: TEMPO_RECIPIENT })
+    const stored = JSON.parse(env.stored.get(registered.id)!) as StoredEndpoint
+    assert.deepEqual(stored.payment!.tempo, { recipient: TEMPO_RECIPIENT })
   })
 
   it('stores no tempo field when not requested', async () => {
@@ -107,8 +107,8 @@ describe('tempo registration', () => {
       payment: { method: 'usdcbase', recipient: RECIPIENT },
     })
     const registered = await registerEndpoint(env, 'https://pimpp.dev/register', input)
-    const stored = JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint
-    assert.equal('tempo' in stored.payment, false)
+    const stored = JSON.parse(env.stored.get(registered.id)!) as StoredEndpoint
+    assert.equal('tempo' in stored.payment!, false)
   })
 
   it('rejects an invalid tempo recipient with a 400', async () => {
@@ -182,12 +182,17 @@ describe('enable-tempo helper', () => {
     })
     const enabled = JSON.parse(env.stored.get(id)!)
     assert.deepEqual(enabled.payment.tempo, { recipient: TEMPO_RECIPIENT })
-    assert.deepEqual({ ...enabled, payment: { ...enabled.payment, tempo: undefined } }, {
-      ...before,
-      payment: { ...before.payment, tempo: undefined },
-    })
+    assert.deepEqual(enabled.payments.at(-1), { method: 'tempo', recipient: TEMPO_RECIPIENT })
+    const { payment: _p1, payments: _s1, ...enabledRest } = enabled
+    const { payment: _p2, payments: _s2, ...beforeRest } = before
+    assert.deepEqual(enabledRest, beforeRest)
     await updateEndpointTempoOffer(env.ENDPOINTS, id, { apply: true, recipient: null })
-    assert.equal('tempo' in JSON.parse(env.stored.get(id)!).payment, false)
+    const disabled = JSON.parse(env.stored.get(id)!)
+    assert.equal('tempo' in disabled.payment, false)
+    assert.equal(
+      disabled.payments.some((entry: { method: string }) => entry.method === 'tempo'),
+      false,
+    )
   })
 
   it('rejects unknown endpoints and invalid recipients', async () => {
@@ -213,7 +218,7 @@ describe('usdcbase rename compatibility', () => {
       'https://pimpp.dev/register',
       parseRegisterEndpointInput({ ...base, payment: { method: 'usdc-base', recipient: RECIPIENT } }),
     )
-    assert.equal((JSON.parse(env.stored.get(registered.id)!) as PimpEndpoint).payment.method, 'usdcbase')
+    assert.equal((JSON.parse(env.stored.get(registered.id)!) as StoredEndpoint).payment!.method, 'usdcbase')
   })
 
   it('loads a stored usdc-base record as usdcbase and offers method="usdcbase"', async () => {
@@ -221,14 +226,13 @@ describe('usdcbase rename compatibility', () => {
     const env = createKvEnv()
     const endpoint = createEndpoint()
     const legacy = {
-      ...endpoint,
-      payment: { ...endpoint.payment, method: 'usdc-base' },
+      ...legacyRecord(endpoint),
       upstreamHeaders: undefined,
       upstreamQuery: undefined,
     }
     env.stored.set('ep1', JSON.stringify(legacy))
     const loaded = (await getEndpoint(env, 'ep1'))!
-    assert.equal(loaded.payment.method, 'usdcbase')
+    assert.equal(loaded.payments[0]!.method, 'usdcbase')
     assert.equal(env.stored.get('ep1'), JSON.stringify(legacy))
 
     installFetch(redis)
@@ -239,7 +243,7 @@ describe('usdcbase rename compatibility', () => {
   })
 
   it('still returns 410 for an unknown stored method', async () => {
-    const endpoint = { ...createEndpoint(), payment: { ...createEndpoint().payment, method: 'tempo-usd' } }
+    const endpoint = { ...createEndpoint(), payments: [] }
     const response = await handleProxyRequest(
       new Request(`${URL_BASE}/search`),
       createRedisEnv(),
@@ -252,7 +256,7 @@ describe('usdcbase rename compatibility', () => {
   it('lets enable-tempo update a record that still says usdc-base', async () => {
     const env = createKvEnv()
     const endpoint = createEndpoint()
-    env.stored.set('legacy', JSON.stringify({ ...endpoint, payment: { ...endpoint.payment, method: 'usdc-base' } }))
+    env.stored.set('legacy', JSON.stringify(legacyRecord(endpoint)))
     const result = await updateEndpointTempoOffer(env.ENDPOINTS, 'legacy', { apply: true, recipient: true })
     assert.deepEqual(result.after, { recipient: RECIPIENT })
     assert.equal(JSON.parse(env.stored.get('legacy')!).payment.method, 'usdc-base')
@@ -607,18 +611,26 @@ function createKvEnv(overrides: Partial<Bindings> = {}) {
   return Object.assign(env, { stored }) as Bindings & { stored: Map<string, string> }
 }
 
-function createEndpoint(options: { tempo?: boolean } = {}): PimpEndpoint {
-  const payment = {
-    ...createDefaultUsdcBasePayment(RECIPIENT),
-    ...(options.tempo ? { tempo: { recipient: RECIPIENT } } : {}),
+/** A record as written before `payments` existed: single `usdc-base` payment object. */
+function legacyRecord(endpoint: PimpEndpoint) {
+  const { payments, ...rest } = endpoint
+  const usdc = payments.find((entry) => entry.method === 'usdcbase')!
+  const tempo = payments.find((entry) => entry.method === 'tempo')
+  return {
+    ...rest,
+    payment: { ...usdc, method: 'usdc-base', ...(tempo ? { tempo: { recipient: tempo.recipient } } : {}) },
   }
+}
+
+function createEndpoint(options: { tempo?: boolean } = {}): PimpEndpoint {
+  const payment = createDefaultUsdcBasePayment(RECIPIENT)
   return {
     callCount: 0,
     createdAt: 1,
     id: 'ep1',
     originUrl: 'https://api.example.com',
     owner: createWalletOwner(payment),
-    payment,
+    payments: [payment, ...(options.tempo ? [{ method: 'tempo' as const, recipient: RECIPIENT }] : [])],
     routePricesAtomic: { '/search': '10000' },
     upstreamHeaders: {},
     upstreamQuery: {},

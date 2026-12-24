@@ -153,9 +153,9 @@ describe('createChallengeState', () => {
   it('stores payment method metadata and a charge request snapshot', () => {
     const endpoint = {
       id: 'endpoint-1',
-      payment: createDefaultUsdcBasePayment(
-        getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
-      ),
+      payments: [
+        createDefaultUsdcBasePayment(getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')),
+      ],
     }
 
     assert.deepEqual(
@@ -163,7 +163,7 @@ describe('createChallengeState', () => {
         chargeRequest: {
           amount: '10000',
           currency: 'usdc',
-          recipient: endpoint.payment.recipient,
+          recipient: endpoint.payments[0]!.recipient,
           description: 'Proxy access for endpoint-1/search',
           methodDetails: {
             chainId: USDC_BASE_CHAIN_ID,
@@ -174,6 +174,7 @@ describe('createChallengeState', () => {
         endpoint,
         expiresAt: 1_000,
         issuedAt: 500,
+        paymentMethod: 'usdcbase',
         routePath: '/search',
       }),
       {
@@ -185,7 +186,7 @@ describe('createChallengeState', () => {
         chargeRequest: {
           amount: '10000',
           currency: 'usdc',
-          recipient: endpoint.payment.recipient,
+          recipient: endpoint.payments[0]!.recipient,
           description: 'Proxy access for endpoint-1/search',
           methodDetails: {
             chainId: USDC_BASE_CHAIN_ID,

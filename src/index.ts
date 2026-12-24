@@ -1,5 +1,4 @@
 import { Hono } from 'hono'
-import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 
 import { parseOptionalString } from './config.js'
 import { handleGateway } from './gateway.js'
@@ -11,7 +10,7 @@ import {
   registerEndpoint,
 } from './registry.js'
 import { describeQuery, logDivider, logError, logStage, logSuccess, logWarn } from './log.js'
-import { getTempoConfig, isTempoEnabled } from './payments/tempo.js'
+import { getPaymentAdapter, getPaymentEntry, listPaymentAdapters, usdcBaseAdapter } from './payments/index.js'
 import { handleProxyRequest } from './proxy.js'
 import { checkRateLimit, getCallCounts, getRegisterRateLimit } from './replay.js'
 import { getProxyTemplates } from './templates/index.js'
@@ -44,34 +43,17 @@ app.get('/robots.txt', (c) =>
 )
 
 app.get('/.well-known/payment', (c) => {
-  const tempoConfig = isTempoEnabled(c.env) ? getTempoConfig(c.env) : null
+  const methods = listPaymentAdapters()
+    .filter((adapter) => adapter.isEnabled(c.env))
+    .map((adapter) => adapter.discovery(c.env))
+  // Legacy top-level fields stay pinned to usdcbase for backward compatibility.
+  const legacy = usdcBaseAdapter.discovery(c.env)
   return c.json({
-    // Legacy top-level fields (usdcbase) kept for backward compatibility.
-    intent: 'charge',
-    method: 'usdcbase',
-    network: 'base',
-    token: USDC_BASE_ADDRESS,
-    methods: [
-      {
-        intent: 'charge',
-        method: 'usdcbase',
-        network: 'base',
-        chainId: USDC_BASE_CHAIN_ID,
-        token: USDC_BASE_ADDRESS,
-      },
-      ...(tempoConfig
-        ? [
-            {
-              intent: 'charge',
-              method: 'tempo',
-              network: tempoConfig.network,
-              chainId: tempoConfig.chainId,
-              currency: tempoConfig.currency,
-              optIn: true,
-            },
-          ]
-        : []),
-    ],
+    intent: legacy.intent,
+    method: legacy.method,
+    network: legacy.network,
+    token: legacy.token,
+    methods,
   })
 })
 
@@ -145,20 +127,29 @@ app.get('/p/:id/status', async (c) => {
     logWarn('STATUS', `counters unavailable error=${error instanceof Error ? error.message : String(error)}`)
   }
   logStage('STATUS', `id=${endpoint.id} calls=${callCount}`)
+  const usdc = getPaymentEntry(endpoint, 'usdcbase')
   return c.json({
     callCount,
     ...(partial ? { callCountPartial: true } : { releasedCount }),
     createdAt: endpoint.createdAt,
     originHost: new URL(endpoint.originUrl).host,
     owner: endpoint.owner,
-    payment: {
-      chainId: endpoint.payment.chainId,
-      currency: endpoint.payment.currency,
-      method: endpoint.payment.method,
-      network: endpoint.payment.network,
-      recipient: endpoint.payment.recipient,
-      token: endpoint.payment.token,
-    },
+    ...(usdc
+      ? {
+          payment: {
+            chainId: usdc.chainId,
+            currency: usdc.currency,
+            method: usdc.method,
+            network: usdc.network,
+            recipient: usdc.recipient,
+            token: usdc.token,
+          },
+        }
+      : {}),
+    payments: endpoint.payments.map((entry) => ({
+      ...entry,
+      enabled: getPaymentAdapter(entry.method).isEnabled(c.env),
+    })),
     ...(endpoint.routePricesAtomic
       ? { routePricesAtomic: endpoint.routePricesAtomic }
       : { priceAtomic: endpoint.priceAtomic }),
