@@ -52,7 +52,7 @@ Settlement is not delivery. PIMPP claims the transaction id atomically (`pending
 
 When a payment is released, the same credential can be resent until the challenge expires and the request will be verified again. Upstream 401/403/404 responses caused by a misconfigured provider are still consumed: this is a known limitation and the provider's responsibility. `GET /p/:id/status` reports `callCount` (paid) and `releasedCount`.
 
-See [SECURITY.md](SECURITY.md) for the security model and [AUDIT.md](AUDIT.md) for the full audit.
+See [SECURITY.md](SECURITY.md) for the security model.
 
 ## What is included
 
@@ -425,7 +425,7 @@ examples/
 
 ## Security notes
 
-Full model: [SECURITY.md](SECURITY.md). Audit: [AUDIT.md](AUDIT.md).
+Full model: [SECURITY.md](SECURITY.md).
 
 - upstream auth data is encrypted before storage
 - payment transaction ids are lowercased and atomically claimed after verification to prevent replay

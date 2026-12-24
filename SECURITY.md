@@ -45,8 +45,5 @@ Primary rate-limit control should be Cloudflare WAF rules in front of the Worker
 - **Unauthenticated registration.** Anyone can register an endpoint. Owner is the recipient address and is informational only. There is no update or delete API.
 - **Encryption without AAD.** Anyone with KV write access can swap encrypted header/query ciphertexts between records. The format is unchanged.
 - **Provider misconfiguration.** Upstream 401/403/404 responses consume the payment.
-- **Dependencies.** Remaining `npm audit` advisories need the mppx 0.22 major upgrade (see `AUDIT.md`).
-
-See `AUDIT.md` for the findings list with evidence.
 
 Note, 2026-12-12: tempo-usd removed (no endpoints used it).
