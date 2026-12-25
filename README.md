@@ -76,15 +76,20 @@ See [SECURITY.md](SECURITY.md) for the security model.
 Off by default. Both switches must be on for an endpoint to advertise Tempo:
 
 1. Deployment: `TEMPO_ENABLED=true` (optionally `TEMPO_NETWORK=mainnet|testnet`, default `mainnet`; `TEMPO_RPC_URL` overrides the mppx default RPC).
-2. Endpoint: `payment.tempo` in the registration body, either `true` (recipient = the usdcbase recipient) or `{ "recipient": "0x..." }`.
+2. Endpoint: a `tempo` entry in `payments` (recipient optional, defaults to the first recipient in the list), or the legacy `payment.tempo` shorthand, either `true` (recipient = the usdcbase recipient) or `{ "recipient": "0x..." }`.
 
 ```json
 {
   "baseUrl": "https://api.example.com/v1",
-  "payment": { "method": "usdcbase", "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00", "tempo": true },
+  "payments": [
+    { "method": "usdcbase", "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00" },
+    { "method": "tempo" }
+  ],
   "routePricesUsdc": { "/search": "0.01" }
 }
 ```
+
+`payments` is a list of 1 to 8 entries with no repeated method; the order of the list is the order of the offers in the 402. For now the list must include a `usdcbase` entry (the endpoint owner is derived from it). The single `payment` object (with `payment.tempo`) still works and is equivalent to `payments: [usdcbase, tempo]`; send either `payment` or `payments`, not both. `GET /p/:id/status` keeps its `payment` object and adds a `payments` array with an `enabled` flag per entry.
 
 Existing endpoints can opt in without re-registering (there is no owner-authenticated update API yet) with `scripts/enable-tempo.ts <endpointId> [recipient]` (dry run; `--apply` writes the KV record; `--disable` removes the offer).
 
@@ -337,7 +342,7 @@ PIMP_REGISTER_INSTRUCTIONS=Call one of the proxied URLs. Unpaid requests receive
 USDC_CONFIRMATION_POLL_INTERVAL_MS=1000
 USDC_CONFIRMATION_POLL_ATTEMPTS=10
 USDC_CONFIRMATION_BLOCKS=1
-TEMPO_ENABLED=false                   # "true" advertises the Tempo charge on endpoints with payment.tempo
+TEMPO_ENABLED=false                   # "true" advertises the Tempo charge on endpoints with a tempo entry
 TEMPO_NETWORK=mainnet                 # mainnet (chain 4217) | testnet (chain 42431)
 TEMPO_RPC_URL=                        # optional; defaults to the mppx Tempo RPCs
 ```

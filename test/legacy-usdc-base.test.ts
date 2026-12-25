@@ -30,7 +30,7 @@ function createEndpoint(): PimpEndpoint {
     id: 'ep1',
     originUrl: 'https://api.example.com',
     owner: createWalletOwner(payment),
-    payment,
+    payments: [payment],
     routePricesAtomic: { '/search': '10000' },
     upstreamHeaders: {},
     upstreamQuery: {},

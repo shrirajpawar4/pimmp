@@ -1,5 +1,8 @@
 import { Store } from 'mppx/server'
 
+import { getRedis } from './replay.js'
+import type { Bindings } from './types.js'
+
 /** The subset of the Upstash Redis client the replay store needs (and tests can fake). */
 export type ReplayRedis = {
   del(...keys: string[]): Promise<unknown>
@@ -114,4 +117,19 @@ export function createTempoReplayStore(redis: ReplayRedis, keyPrefix = '') {
     } as never,
     { keyPrefix },
   ) as Store.AtomicStore
+}
+
+/** @internal exported for tests. */
+export function getTempoRedis(env: Bindings) {
+  const redis = getRedis(env)
+  return {
+    del: (...keys: string[]) => redis.del(...keys),
+    eval: (script: string, keys: string[], args: string[]) => redis.eval(script, keys, args),
+    get: (key: string) => redis.get(key),
+    set: (key: string, value: string, options?: { nx?: boolean; px?: number; pxat?: number }) => {
+      if (options?.nx && options.pxat) return redis.set(key, value, { nx: true, pxat: options.pxat })
+      if (options?.px) return redis.set(key, value, { px: options.px })
+      return redis.set(key, value)
+    },
+  }
 }

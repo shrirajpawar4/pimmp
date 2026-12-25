@@ -5,7 +5,7 @@ import { getAddress } from 'viem'
 
 import { resolvePaymentVerification, validateAndConsumePayment } from '../src/payment.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
-import { getPaymentAdapter, usdcBaseAdapter } from '../src/payments/index.js'
+import { getPaymentEntry, usdcBaseAdapter } from '../src/payments/index.js'
 import { createWalletOwner } from '../src/registry.js'
 import { CHALLENGE_STORE_MARGIN_SECONDS, claimTxid, DEFAULT_SPENT_TTL_SECONDS, storeChallenge } from '../src/replay.js'
 import type { Bindings, ChallengeState, LegacyChallengeState, PimpEndpoint } from '../src/types.js'
@@ -31,7 +31,7 @@ describe('resolvePaymentVerification', () => {
     assert.equal(result.ok, true)
     if (!result.ok) return
     assert.equal(result.matchedRoute.path, '/search')
-    assert.equal(result.chargeRequest.recipient, endpoint.payment.recipient)
+    assert.equal(result.chargeRequest.recipient, getPaymentEntry(endpoint, 'usdcbase')!.recipient)
   })
 
   it('treats a challenge state stored with the pre-rename usdc-base id as usdcbase', () => {
@@ -88,7 +88,7 @@ describe('resolvePaymentVerification', () => {
       chargeRequest: {
         amount: '10000',
         currency: 'usdc',
-        recipient: endpoint.payment.recipient,
+        recipient: getPaymentEntry(endpoint, 'usdcbase')!.recipient,
         description: 'Proxy access for endpoint-1/search',
         methodDetails: {
           chainId: USDC_BASE_CHAIN_ID,
@@ -115,7 +115,7 @@ describe('resolvePaymentVerification', () => {
     const legacyChallenge: LegacyChallengeState = {
       endpointId: endpoint.id,
       expectedAmount: '10000',
-      expectedRecipient: endpoint.payment.recipient,
+      expectedRecipient: getPaymentEntry(endpoint, 'usdcbase')!.recipient,
       expiresAt: 5_000,
       routePath: '/search',
     }
@@ -292,7 +292,7 @@ function createEndpoint(overrides: Partial<PimpEndpoint> = {}): PimpEndpoint {
     id: 'endpoint-1',
     originUrl: 'https://api.example.com',
     owner: createWalletOwner(payment),
-    payment,
+    payments: [payment],
     routePricesAtomic: {
       '/search': '10000',
     },
@@ -306,13 +306,13 @@ function createChallenge(
   endpoint: PimpEndpoint,
   overrides: Partial<ChallengeState> = {},
 ): ChallengeState {
-  const adapter = getPaymentAdapter(endpoint.payment.method)
+  const adapter = usdcBaseAdapter
 
   return {
     endpointId: endpoint.id,
     expiresAt: 5_000,
     routePath: '/search',
-    paymentMethod: endpoint.payment.method,
+    paymentMethod: 'usdcbase',
     chargeRequest: adapter.serializeChargeRequest(
       adapter.buildChargeRequest(endpoint, { path: '/search', priceAtomic: '10000' }),
     ),

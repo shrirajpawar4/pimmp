@@ -4,25 +4,38 @@ import { z } from 'zod'
 
 import { parseOptionalIntegerInRange } from './config.js'
 import { decryptMap, encryptMap } from './crypto.js'
+import { DEFAULT_ROUTE_PATH, MAX_ROUTE_PATH_LENGTH, normalizeRoutePath } from './routes.js'
+import { logWarn } from './log.js'
+import {
+  getPaymentEntry,
+  isKnownPaymentMethod,
+  listPaymentAdapters,
+  normalizePaymentMethodId,
+  tempoAdapter,
+  usdcBaseAdapter,
+} from './payments/index.js'
 import { createDefaultUsdcBasePayment } from './payments/usdc-base.js'
-import { normalizeUsdcBasePaymentInput } from './payments/usdc-base.js'
 import {
   LEGACY_USDC_BASE_METHOD,
   type Bindings,
-  type EndpointPaymentConfig,
   type EndpointOwner,
-  type LegacyStoredEndpoint,
-  type MatchedRoute,
+  type EndpointPaymentEntry,
+  type LegacyPaymentConfig,
   type PimpEndpoint,
+  type RawStoredEndpoint,
   type RegisterEndpointInput,
   type RegisterEndpointResult,
+  type RegisterPaymentEntryInput,
   type StoredEndpoint,
+  type TempoPaymentEntry,
+  type UsdcBasePaymentEntry,
 } from './types.js'
+
+export { MAX_ROUTE_PATH_LENGTH, matchRoutePrice, normalizeRoutePath } from './routes.js'
 
 const MIN_PRICE_ATOMIC = 1_000n
 const MAX_PRICE_ATOMIC = 100_000_000n
 const DEFAULT_ENDPOINT_ID_LENGTH = 10
-const DEFAULT_ROUTE_PATH = '/'
 const SELF_HOSTS = ['pimpp.dev', 'www.pimpp.dev']
 const BLOCKED_HOST_NAMES = new Set(['localhost', 'metadata.google.internal'])
 const BLOCKED_HOST_SUFFIXES = [
@@ -38,7 +51,7 @@ const BLOCKED_HOST_SUFFIXES = [
   'lvh.me',
 ]
 export const MAX_ROUTE_PRICES = 100
-export const MAX_ROUTE_PATH_LENGTH = 512
+export const MAX_PAYMENT_ENTRIES = 8
 export const MAX_REGISTER_BODY_BYTES = 64 * 1024
 const MAX_UPSTREAM_HEADERS = 20
 const MAX_UPSTREAM_HEADER_VALUE_BYTES = 8 * 1024
@@ -75,6 +88,19 @@ export const registerEndpointInputSchema = z.object({
       }),
     ])
     .optional(),
+  payments: z
+    .array(
+      z.discriminatedUnion(
+        'method',
+        listPaymentAdapters().map((adapter) => adapter.registration.inputSchema) as unknown as [
+          z.ZodObject,
+          ...z.ZodObject[],
+        ],
+      ),
+    )
+    .min(1, 'payments must include at least one entry')
+    .max(MAX_PAYMENT_ENTRIES)
+    .optional(),
   priceUsdc: z.string().optional(),
   routePricesUsdc: z
     .record(z.string().max(MAX_ROUTE_PATH_LENGTH), z.string().max(64))
@@ -92,6 +118,16 @@ export function parseRegisterEndpointInput(value: unknown): RegisterEndpointInpu
     value !== null &&
     typeof (value as { payment?: unknown }).payment === 'object' &&
     (value as { payment: { method?: unknown } | null }).payment?.method === 'tempo-usd'
+  ) {
+    throw new Error('payment method tempo-usd is no longer supported; use usdcbase')
+  }
+  if (
+    typeof value === 'object' &&
+    value !== null &&
+    Array.isArray((value as { payments?: unknown }).payments) &&
+    (value as { payments: unknown[] }).payments.some(
+      (entry) => (entry as { method?: unknown } | null)?.method === 'tempo-usd',
+    )
   ) {
     throw new Error('payment method tempo-usd is no longer supported; use usdcbase')
   }
@@ -123,8 +159,8 @@ export async function registerEndpoint(
   const id = nanoid(getEndpointIdLength(env))
   const upstreamHeaders = normalizeUpstreamHeaders(input)
   const upstreamQuery = normalizeUpstreamQuery(input)
-  const payment = normalizeEndpointPayment(env, input)
-  const owner = createWalletOwner(payment)
+  const payments = normalizeEndpointPayments(input)
+  const owner = createWalletOwner(getPaymentEntry({ payments }, 'usdcbase')!)
 
   let encryptedHeaders: StoredEndpoint['upstreamHeaders']
   let encryptedQuery: StoredEndpoint['upstreamQuery']
@@ -141,7 +177,8 @@ export async function registerEndpoint(
     id,
     originUrl: originUrl.toString(),
     owner,
-    payment,
+    payment: toLegacyPaymentMirror(payments),
+    payments,
     ...(routePricesAtomic ? { routePricesAtomic } : {}),
     ...(fallbackPriceAtomic ? { priceAtomic: fallbackPriceAtomic } : {}),
     upstreamHeaders: encryptedHeaders,
@@ -169,24 +206,98 @@ export async function registerEndpoint(
   }
 }
 
-function normalizeEndpointPayment(
-  env: Bindings,
-  input: RegisterEndpointInput,
-): EndpointPaymentConfig {
-  if (!input.payment) {
+function normalizeEndpointPayments(input: RegisterEndpointInput): EndpointPaymentEntry[] {
+  if (input.payment && input.payments) {
+    throw new Error('use either payment or payments, not both')
+  }
+  let entries: EndpointPaymentEntry[]
+  if (input.payments) {
+    entries = normalizePaymentEntries(input.payments)
+  } else if (input.payment) {
+    entries = legacyPaymentInputToEntries(input.payment)
+  } else {
     if (!input.destinationWallet) {
       throw new Error('destinationWallet is required')
     }
-    return createDefaultUsdcBasePayment(validateDestinationWallet(input.destinationWallet))
+    entries = [createDefaultUsdcBasePayment(validateDestinationWallet(input.destinationWallet))]
   }
+  assertRegistrablePayments(entries)
+  return entries
+}
 
-  return normalizeUsdcBasePaymentInput(input.payment)
+function findAdapterFor(method: string) {
+  const normalized = normalizePaymentMethodId(method)
+  const adapter = listPaymentAdapters().find((candidate) => candidate.method === normalized)
+  if (!adapter) throw new Error(`unsupported payment method: ${method}`)
+  return adapter
+}
+
+function normalizePaymentEntries(inputs: RegisterPaymentEntryInput[]): EndpointPaymentEntry[] {
+  const out: Array<EndpointPaymentEntry | undefined> = inputs.map(() => undefined)
+  // Pass 1: entries that carry their own recipient. Pass 2: the rest default to the first of those.
+  inputs.forEach((input, index) => {
+    if (input.recipient !== undefined) {
+      out[index] = findAdapterFor(input.method).registration.normalize(input, {})
+    }
+  })
+  const defaultRecipient = out.find((entry) => entry !== undefined)?.recipient
+  inputs.forEach((input, index) => {
+    if (out[index] === undefined) {
+      out[index] = findAdapterFor(input.method).registration.normalize(input, { defaultRecipient })
+    }
+  })
+  return out as EndpointPaymentEntry[]
+}
+
+function legacyPaymentInputToEntries(
+  payment: NonNullable<RegisterEndpointInput['payment']>,
+): EndpointPaymentEntry[] {
+  const usdc = usdcBaseAdapter.registration.normalize(
+    {
+      method: payment.method,
+      recipient: payment.recipient,
+      chainId: payment.chainId,
+      network: payment.network,
+      token: payment.token,
+    },
+    {},
+  )
+  if (payment.tempo === undefined) return [usdc]
+  const tempo = tempoAdapter.registration.normalize(
+    payment.tempo === true ? { method: 'tempo' } : { method: 'tempo', recipient: payment.tempo.recipient },
+    { defaultRecipient: usdc.recipient },
+  )
+  return [usdc, tempo]
+}
+
+/**
+ * Step-1 restriction: every endpoint must carry a usdcbase entry (owner wallet derives from it,
+ * the rollback mirror needs it, and it prevents tempo-only endpoints that die when
+ * TEMPO_ENABLED=false). Relax here once owner auth lands.
+ */
+function assertRegistrablePayments(entries: EndpointPaymentEntry[]) {
+  if (new Set(entries.map((entry) => entry.method)).size !== entries.length) {
+    throw new Error('payments must not repeat a method')
+  }
+  if (!entries.some((entry) => entry.method === 'usdcbase')) {
+    throw new Error('payments must include a usdcbase entry')
+  }
+}
+
+/** Single-method shape older workers understand: first usdcbase entry plus an optional tempo offer. */
+export function toLegacyPaymentMirror(entries: EndpointPaymentEntry[]): LegacyPaymentConfig {
+  const usdc = entries.find((entry): entry is UsdcBasePaymentEntry => entry.method === 'usdcbase')
+  if (!usdc) throw new Error('payments must include a usdcbase entry')
+  const tempo = entries.find((entry): entry is TempoPaymentEntry => entry.method === 'tempo')
+  return tempo ? { ...usdc, tempo: { recipient: tempo.recipient } } : { ...usdc }
 }
 
 /**
  * Sets or clears the Tempo offer on a stored endpoint (used by scripts/enable-tempo.ts; the
- * gateway has no owner-authenticated update API). Touches only `payment.tempo` in the raw KV
- * record, so encrypted upstream headers and counters are preserved. Writes only when `apply`.
+ * gateway has no owner-authenticated update API). Records with a `payments` list get their tempo
+ * entry replaced, appended or removed and the legacy `payment` mirror rewritten; older records
+ * only have `payment.tempo` touched. Encrypted upstream headers and counters are preserved.
+ * Writes only when `apply`.
  */
 export async function updateEndpointTempoOffer(
   kv: Pick<KVNamespace, 'get' | 'put'>,
@@ -195,12 +306,47 @@ export async function updateEndpointTempoOffer(
 ): Promise<{ after: unknown; before: unknown }> {
   const raw = await kv.get(id)
   if (!raw) throw new Error(`endpoint ${id} not found`)
-  const stored = JSON.parse(raw) as LegacyStoredEndpoint | StoredEndpoint
-  if (!('payment' in stored) || ![LEGACY_USDC_BASE_METHOD, 'usdcbase'].includes(stored.payment.method)) {
-    throw new Error(`endpoint ${id} does not have a usdcbase payment config`)
+  const record = JSON.parse(raw) as RawStoredEndpoint
+  const noUsdc = () => new Error(`endpoint ${id} does not have a usdcbase payment config`)
+
+  if (Array.isArray(record.payments)) {
+    const list = record.payments
+    const usdcEntry = list.find((entry) => normalizePaymentMethodId(entry.method) === 'usdcbase') as
+      | ({ recipient: string } & Record<string, unknown>)
+      | undefined
+    if (!usdcEntry) throw noUsdc()
+    const tempoIndex = list.findIndex((entry) => entry.method === 'tempo')
+    const beforeEntry = tempoIndex >= 0 ? (list[tempoIndex] as unknown as { recipient: string }) : undefined
+    const before = beforeEntry ? { recipient: beforeEntry.recipient } : undefined
+    let payments: Array<{ method: string } & Record<string, unknown>>
+    let after: { recipient: string } | undefined
+    if (options.recipient === null) {
+      payments = list.filter((entry) => entry.method !== 'tempo')
+    } else {
+      const recipient = options.recipient === true ? usdcEntry.recipient : options.recipient
+      if (!isAddress(recipient, { strict: false })) {
+        throw new Error('tempo.recipient must be a valid EVM address')
+      }
+      after = { recipient: getAddress(recipient) }
+      const entry = { method: 'tempo', recipient: after.recipient }
+      payments =
+        tempoIndex >= 0
+          ? list.map((existing, index) => (index === tempoIndex ? entry : existing))
+          : [...list, entry]
+    }
+    if (options.apply) {
+      const mirror = toLegacyPaymentMirror(normalizeStoredPayments({ ...record, payments }))
+      await kv.put(id, JSON.stringify({ ...record, payment: mirror, payments }))
+    }
+    return { after, before }
+  }
+
+  const stored = record as unknown as { payment?: LegacyPaymentConfig }
+  if (!stored.payment || ![LEGACY_USDC_BASE_METHOD, 'usdcbase'].includes(stored.payment.method)) {
+    throw noUsdc()
   }
   const { tempo: before, ...rest } = stored.payment
-  let payment: EndpointPaymentConfig
+  let payment: LegacyPaymentConfig
   if (options.recipient === null) {
     payment = rest
   } else {
@@ -211,12 +357,12 @@ export async function updateEndpointTempoOffer(
     payment = { ...rest, tempo: { recipient: getAddress(recipient) } }
   }
   if (options.apply) {
-    await kv.put(id, JSON.stringify({ ...stored, payment }))
+    await kv.put(id, JSON.stringify({ ...record, payment }))
   }
   return { after: payment.tempo, before }
 }
 
-export function createWalletOwner(payment: EndpointPaymentConfig): EndpointOwner {
+export function createWalletOwner(payment: { chainId: number; recipient: string }): EndpointOwner {
   return {
     type: 'wallet',
     chainId: payment.chainId,
@@ -227,25 +373,8 @@ export function createWalletOwner(payment: EndpointPaymentConfig): EndpointOwner
 export async function getEndpoint(env: Bindings, id: string): Promise<PimpEndpoint | null> {
   const raw = await env.ENDPOINTS.get(id)
   if (!raw) return null
-  const stored = JSON.parse(raw) as LegacyStoredEndpoint | StoredEndpoint
+  const stored = JSON.parse(raw) as RawStoredEndpoint
   return hydrateEndpoint(env, stored)
-}
-
-export function matchRoutePrice(endpoint: PimpEndpoint, path: string): MatchedRoute | null {
-  const normalizedPath = normalizeRoutePath(path)
-  if (endpoint.routePricesAtomic && Object.keys(endpoint.routePricesAtomic).length > 0) {
-    const priceAtomic = endpoint.routePricesAtomic[normalizedPath]
-    if (!priceAtomic) return null
-    return {
-      path: normalizedPath,
-      priceAtomic,
-    }
-  }
-  if (!endpoint.priceAtomic) return null
-  return {
-    path: DEFAULT_ROUTE_PATH,
-    priceAtomic: endpoint.priceAtomic,
-  }
 }
 
 export function validateOriginUrl(value: string, options: { selfHosts?: string[] } = {}) {
@@ -289,27 +418,6 @@ export function normalizePrice(
   return atomic.toString()
 }
 
-export function normalizeRoutePath(value: string) {
-  if (!value) {
-    throw new Error('route path must not be empty')
-  }
-  if (value.length > MAX_ROUTE_PATH_LENGTH) {
-    throw new Error(`route path must be at most ${MAX_ROUTE_PATH_LENGTH} characters`)
-  }
-  if (value.includes('?') || value.includes('#')) {
-    throw new Error('route path must not include query strings or fragments')
-  }
-  const trimmed = value.trim()
-  if (!trimmed) {
-    throw new Error('route path must not be empty')
-  }
-  const normalized = trimmed.startsWith('/') ? trimmed : `/${trimmed}`
-  if (normalized !== '/' && normalized.endsWith('/')) {
-    return normalized.slice(0, -1)
-  }
-  return normalized
-}
-
 export function validateDestinationWallet(value: string) {
   if (!isAddress(value)) {
     throw new Error('destinationWallet must be a valid EVM address')
@@ -317,33 +425,68 @@ export function validateDestinationWallet(value: string) {
   return getAddress(value)
 }
 
-/** Records written before the rename carry `usdc-base`; normalize on read without rewriting KV. */
-function normalizeStoredPayment(payment: EndpointPaymentConfig): EndpointPaymentConfig {
-  return (payment.method as string) === LEGACY_USDC_BASE_METHOD
-    ? { ...payment, method: 'usdcbase' }
-    : payment
+/**
+ * Hydrates the payment entries of a stored record (current, `payment`-only, `destinationWallet`).
+ * Unknown methods are dropped; the KV record is never rewritten.
+ */
+export function normalizeStoredPayments(raw: RawStoredEndpoint): EndpointPaymentEntry[] {
+  if (Array.isArray(raw.payments)) {
+    const entries: EndpointPaymentEntry[] = []
+    for (const entry of raw.payments) {
+      const method = normalizePaymentMethodId(String(entry?.method))
+      if (!isKnownPaymentMethod(method)) {
+        logWarn('ENDPOINT', `dropped unknown payment method=${String(entry?.method)} id=${raw.id}`)
+        continue
+      }
+      entries.push({ ...entry, method } as EndpointPaymentEntry)
+    }
+    return entries
+  }
+  if (raw.payment) {
+    if (raw.payment.method !== 'usdcbase' && raw.payment.method !== LEGACY_USDC_BASE_METHOD) {
+      return []
+    }
+    const { tempo, ...usdc } = raw.payment as unknown as LegacyPaymentConfig
+    return [
+      { ...usdc, method: 'usdcbase' },
+      ...(tempo ? [{ method: 'tempo', recipient: tempo.recipient } as TempoPaymentEntry] : []),
+    ]
+  }
+  if (raw.destinationWallet) {
+    return [createDefaultUsdcBasePayment(raw.destinationWallet)]
+  }
+  return []
 }
 
-async function hydrateEndpoint(
-  env: Bindings,
-  stored: LegacyStoredEndpoint | StoredEndpoint,
-): Promise<PimpEndpoint> {
-  const payment = normalizeStoredPayment(
-    'payment' in stored ? stored.payment : createDefaultUsdcBasePayment(stored.destinationWallet),
-  )
-  const owner = 'owner' in stored ? stored.owner : createWalletOwner(payment)
+async function hydrateEndpoint(env: Bindings, stored: RawStoredEndpoint): Promise<PimpEndpoint> {
+  const payments = normalizeStoredPayments(stored)
+  const owner = resolveStoredOwner(stored, payments)
   return {
     callCount: stored.callCount,
     createdAt: stored.createdAt,
     id: stored.id,
     originUrl: stored.originUrl,
     owner,
-    payment,
+    payments,
     priceAtomic: stored.priceAtomic,
     routePricesAtomic: stored.routePricesAtomic,
     upstreamHeaders: await decryptMap(stored.upstreamHeaders, env.PIMP_DATA_KEY),
     upstreamQuery: await decryptMap(stored.upstreamQuery, env.PIMP_DATA_KEY),
   }
+}
+
+function resolveStoredOwner(stored: RawStoredEndpoint, payments: EndpointPaymentEntry[]): EndpointOwner {
+  if (stored.owner) return stored.owner
+  if (stored.payment) {
+    return {
+      type: 'wallet',
+      chainId: stored.payment.chainId as number,
+      address: stored.payment.recipient as string,
+    }
+  }
+  const usdc = getPaymentEntry({ payments }, 'usdcbase')
+  if (usdc) return createWalletOwner(usdc)
+  throw new Error(`endpoint record ${stored.id} has no owner`)
 }
 
 export function getEndpointIdLength(env: Pick<Bindings, 'PIMP_ENDPOINT_ID_LENGTH'>) {

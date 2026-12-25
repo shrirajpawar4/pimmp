@@ -379,6 +379,7 @@ describe('index routing', () => {
         recipient: string
         token: string
       }
+      payments: unknown[]
       routePricesAtomic: Record<string, string>
     }
     assert.equal(typeof statusBody.createdAt, 'number')
@@ -400,6 +401,17 @@ describe('index routing', () => {
         recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
         token: USDC_BASE_ADDRESS,
       },
+      payments: [
+        {
+          method: 'usdcbase',
+          recipient: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
+          currency: 'usdc',
+          network: 'base',
+          chainId: 8453,
+          token: USDC_BASE_ADDRESS,
+          enabled: true,
+        },
+      ],
       routePricesAtomic: {
         '/search': '10000',
       },

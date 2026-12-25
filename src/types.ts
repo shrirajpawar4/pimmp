@@ -3,10 +3,27 @@ export type EncryptedValue = {
   iv: string
 }
 
-export type PaymentMethodId = 'usdcbase'
+export type UsdcBasePaymentEntry = {
+  method: 'usdcbase'
+  recipient: string
+  currency: 'usdc'
+  network: 'base'
+  chainId: 8453
+  token: string
+}
 
-/** Method ids a stored challenge can belong to: the endpoint's primary method or the Tempo offer. */
-export type ChallengeMethodId = PaymentMethodId | 'tempo'
+export type TempoPaymentEntry = {
+  method: 'tempo'
+  /** EVM address receiving OUSD on Tempo. Network/currency come from TEMPO_NETWORK per request. */
+  recipient: string
+}
+
+export type EndpointPaymentEntry = UsdcBasePaymentEntry | TempoPaymentEntry
+/** Union of registered adapter ids; src/payments/index.ts enforces an adapter for each via `satisfies`. */
+export type PaymentMethodId = EndpointPaymentEntry['method']
+export type PaymentEntryFor<M extends PaymentMethodId> = Extract<EndpointPaymentEntry, { method: M }>
+/** @deprecated Alias kept for imports; every registered method can own a challenge. */
+export type ChallengeMethodId = PaymentMethodId
 
 /** Pre-rename wire/stored id, still accepted on registration and read from old records. */
 export const LEGACY_USDC_BASE_METHOD = 'usdc-base'
@@ -23,18 +40,10 @@ export type PaymentCharge = {
   methodDetails: Record<string, unknown>
 }
 
-export type UsdcBasePaymentConfig = {
-  method: 'usdcbase'
-  recipient: string
-  currency: 'usdc'
-  network: 'base'
-  chainId: 8453
-  token: string
-  /** Opt-in Tempo OUSD charge offer (only used while TEMPO_ENABLED=true). */
-  tempo?: TempoOfferConfig
-}
-
-export type EndpointPaymentConfig = UsdcBasePaymentConfig
+/** Pre-list single-method shape: read from old records, still written as a rollback mirror. */
+export type LegacyPaymentConfig = UsdcBasePaymentEntry & { tempo?: TempoOfferConfig }
+/** @deprecated Alias of LegacyPaymentConfig. */
+export type UsdcBasePaymentConfig = LegacyPaymentConfig
 
 export type EndpointOwner = {
   type: 'wallet'
@@ -57,12 +66,23 @@ export type StoredEndpoint = {
   id: string
   originUrl: string
   owner: EndpointOwner
-  payment: EndpointPaymentConfig
+  /** Source of truth. Absent on records written before multi-method payments. */
+  payments?: EndpointPaymentEntry[]
+  /** Legacy shape; on new records a mirror derived from `payments` (ignored on read when `payments` exists). */
+  payment?: LegacyPaymentConfig
   priceAtomic?: string
   routePricesAtomic?: Record<string, string>
   callCount: number
   upstreamHeaders?: Record<string, EncryptedValue>
   upstreamQuery?: Record<string, EncryptedValue>
+}
+
+/** Anything that can be found in KV (current, `payment`-only, `destinationWallet`, unknown methods). */
+export type RawStoredEndpoint = Omit<StoredEndpoint, 'owner' | 'payment' | 'payments'> & {
+  owner?: EndpointOwner
+  destinationWallet?: string
+  payment?: { method: string; recipient?: string; chainId?: number; tempo?: TempoOfferConfig } & Record<string, unknown>
+  payments?: Array<{ method: string } & Record<string, unknown>>
 }
 
 export type LegacyStoredEndpoint = {
@@ -82,13 +102,24 @@ export type PimpEndpoint = {
   id: string
   originUrl: string
   owner: EndpointOwner
-  payment: EndpointPaymentConfig
+  /** Known methods only, in configured order (includes env-disabled entries). */
+  payments: EndpointPaymentEntry[]
   priceAtomic?: string
   routePricesAtomic?: Record<string, string>
   callCount: number
   upstreamHeaders: Record<string, string>
   upstreamQuery: Record<string, string>
 }
+
+export type RegisterUsdcBaseEntryInput = {
+  method: 'usdcbase' | 'usdc-base'
+  recipient: string
+  chainId?: number
+  network?: string
+  token?: string
+}
+export type RegisterTempoEntryInput = { method: 'tempo'; recipient?: string }
+export type RegisterPaymentEntryInput = RegisterUsdcBaseEntryInput | RegisterTempoEntryInput
 
 export type RegisterEndpointInput = {
   authHeader?: {
@@ -99,6 +130,7 @@ export type RegisterEndpointInput = {
   destinationWallet?: string
   originUrl?: string
   payment?: RegisterEndpointPaymentInput
+  payments?: RegisterPaymentEntryInput[]
   priceUsdc?: string
   routePricesUsdc?: Record<string, string>
   upstreamHeaders?: Record<string, string>

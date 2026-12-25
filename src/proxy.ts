@@ -3,28 +3,33 @@ import { Challenge, Receipt } from 'mppx'
 import { parseOptionalPositiveInteger } from './config.js'
 import { acceptLegacyUsdcBaseCredential } from './legacy-usdc-base.js'
 import { describeQuery, logError, logStage, logSuccess, logWarn, redactUrl } from './log.js'
-import { getPaymentAdapter } from './payments/index.js'
-import { matchRoutePrice, normalizeRoutePath, validateOriginUrl } from './registry.js'
+import { getActivePaymentEntries, getPaymentAdapter } from './payments/index.js'
+import type { PaymentMethodAdapter, PaymentRequestState } from './payments/types.js'
+import { validateOriginUrl } from './registry.js'
 import {
   checkRateLimit,
-  finalizeTxid,
   getChallengeRateLimit,
   getChallengeTtlSeconds,
   incrementPaidCalls,
   incrementReleasedCalls,
   recordRefundOwed,
-  releaseTxid,
   storeChallenge,
   type RefundOwedRecord,
 } from './replay.js'
 import type {
   Bindings,
-  ChallengeMethodId,
   ChallengeState,
   PaymentCharge,
+  PaymentMethodId,
   PimpEndpoint,
 } from './types.js'
-import { type PaymentHandlerDeps, type PaymentResult, createPaymentHandler } from './mpp.js'
+import { matchRoutePrice, normalizeRoutePath } from './routes.js'
+import {
+  type PaymentHandlerDeps,
+  type PaymentResult,
+  createPaymentHandler,
+  resolveVerifiedOffer,
+} from './mpp.js'
 
 export const DEFAULT_UPSTREAM_TIMEOUT_MS = 30_000
 export const PAYMENT_STATUS_HEADER = 'x-pimpp-payment-status'
@@ -71,8 +76,13 @@ export async function handleProxyRequest(
   waitUntil?: (promise: Promise<unknown>) => void,
   deps: PaymentHandlerDeps = {},
 ) {
-  if ((endpoint.payment as { method: string }).method !== 'usdcbase') {
+  if (endpoint.payments.length === 0) {
     return jsonResponse({ error: 'payment method no longer supported' }, 410)
+  }
+  if (getActivePaymentEntries(env, endpoint).length === 0) {
+    return jsonResponse({ error: 'no payment method currently available' }, 503, {
+      'retry-after': '60',
+    })
   }
 
   const url = new URL(request.url)
@@ -89,13 +99,12 @@ export async function handleProxyRequest(
     return jsonResponse({ error: 'origin not allowed' }, 502)
   }
 
-  const adapter = getPaymentAdapter(endpoint.payment.method)
-  const chargeRequest = adapter.buildChargeRequest(endpoint, matchedRoute, env)
   const { charge, state } = createPaymentHandler(env, endpoint, url.host, deps)
-  const { handler, tempo } = charge({ matchedRoute, usdcBaseRequest: chargeRequest })
+  const { handler, offers } = charge({ matchedRoute })
   // Transition shim (remove after 2027-01-31): credentials for challenges issued as `usdc-base`.
   const legacy = await acceptLegacyUsdcBaseCredential(request, env, endpoint)
   if (legacy) {
+    state.verifiedMethod = 'usdcbase'
     state.challengeId = legacy.challengeId
     state.txid = legacy.txid
   }
@@ -126,30 +135,28 @@ export async function handleProxyRequest(
       logWarn('RATELIMIT', `challenge limiter unavailable error=${formatError(error)}`)
     }
 
-    // One 402 can carry several offers (usdcbase, optionally tempo); store state for each.
+    // One 402 can carry several offers; store state for each.
     const challenges = Challenge.fromResponseList(result.challenge)
     const issuedAt = Date.now()
     const pending: Array<{ id: string; state: ChallengeState }> = []
     for (const challenge of challenges) {
-      const offer = challenge.method === 'tempo' ? tempo?.charge : adapter.serializeChargeRequest(chargeRequest)
-      const method: ChallengeMethodId | null =
-        challenge.method === 'tempo' ? (tempo ? 'tempo' : null) : challenge.method === adapter.method ? adapter.method : null
-      if (!offer || !method) continue
+      const offer = offers.find((candidate) => candidate.method === challenge.method)
+      if (!offer) continue
       const expiresAt = challenge.expires
         ? Date.parse(challenge.expires)
         : issuedAt + getChallengeTtlSeconds(env) * 1000
       logStage(
         'CHALLENGE',
-        `issued id=${endpoint.id} challenge=${challenge.id} method=${method} route=${matchedRoute.path} amount=${offer.amount}`,
+        `issued id=${endpoint.id} challenge=${challenge.id} method=${offer.method} route=${matchedRoute.path} amount=${offer.storedCharge.amount}`,
       )
       pending.push({
         id: challenge.id,
         state: createChallengeState({
-          chargeRequest: offer,
+          chargeRequest: offer.storedCharge,
           endpoint,
           expiresAt,
           issuedAt,
-          paymentMethod: method,
+          paymentMethod: offer.method,
           routePath: matchedRoute.path,
         }),
       })
@@ -168,16 +175,17 @@ export async function handleProxyRequest(
     return result.challenge
   }
 
-  const txid = state.txid
-  const challengeId = state.challengeId
-  // usdcbase verification sets `state.txid`; otherwise this is a Tempo credential mppx accepted.
-  const isTempoCredential = txid === undefined && tempo !== null
-  const tempoPayment = isTempoCredential ? (state.tempo ?? {}) : undefined
-  if (isTempoCredential && !state.tempoSettledNow) {
+  const offer = resolveVerifiedOffer(request, state, offers)
+  if (!offer) {
+    logError('VERIFY', `paid response without verified method id=${endpoint.id}`)
+    return jsonResponse({ error: 'payment verification failed' }, 500)
+  }
+  const adapter = getPaymentAdapter(offer.method) as PaymentMethodAdapter
+  if (adapter.isRecoveredReplay?.(state)) {
     // mppx recovers the receipt of an already settled credential (GET / body-bound requests) and
     // answers 200 although the inner broadcast rejected the replay. The payment was already
     // delivered (or refund-recorded) by the request that settled it: never forward or refund again.
-    logWarn('REPLAY', `tempo credential already used id=${endpoint.id} challenge=${state.tempo?.challengeId ?? 'unknown'}`)
+    logWarn('REPLAY', `${offer.method} credential already used id=${endpoint.id} challenge=${state.challengeId ?? 'unknown'}`)
     const consumed = jsonResponse({ error: 'payment already used', payment: 'consumed' }, 409, {
       [PAYMENT_STATUS_HEADER]: 'consumed',
     })
@@ -198,15 +206,15 @@ export async function handleProxyRequest(
     proxyInit.duplex = 'half'
   }
 
-  /** Tempo funds already moved: nothing can be released, so the owner owes the payer a refund. */
+  /** Funds already moved: nothing can be released, so the owner owes the payer a refund. */
   const refundOwed = async (response: Response, upstreamStatus: number | 'network') => {
     response.headers.set(PAYMENT_STATUS_HEADER, 'refund-owed')
     const final = result.withReceipt(response)
-    await recordTempoRefund(env, endpoint, {
-      challengeId: tempoPayment?.challengeId,
-      charge: tempo!.charge,
-      payer: tempoPayment?.payer,
-      reference: tempoPayment?.reference ?? readReceiptReference(final),
+    await recordRefund(env, endpoint, {
+      challengeId: state.challengeId,
+      charge: offer.storedCharge,
+      payer: state.payer,
+      reference: state.reference ?? readReceiptReference(final),
       route: matchedRoute.path,
       upstreamStatus,
     })
@@ -221,7 +229,7 @@ export async function handleProxyRequest(
       'RESPONSE',
       `upstream failed id=${endpoint.id} timedOut=${signal.aborted} error=${formatError(error)}`,
     )
-    if (tempoPayment !== undefined) {
+    if (adapter.undelivered === 'refund') {
       return refundOwed(
         jsonResponse(
           { error: 'upstream unavailable', payment: 'refund-owed' },
@@ -230,7 +238,7 @@ export async function handleProxyRequest(
         'network',
       )
     }
-    await release(env, endpoint, txid, challengeId)
+    await release(env, endpoint, adapter, state)
     return jsonResponse(
       {
         error: 'upstream unavailable',
@@ -244,7 +252,7 @@ export async function handleProxyRequest(
 
   const sanitized = sanitizeUpstreamResponse(upstreamResponse)
   if (classifyDelivery(upstreamResponse.status) === 'release') {
-    if (tempoPayment !== undefined) {
+    if (adapter.undelivered === 'refund') {
       logWarn(
         'RESPONSE',
         `status=${upstreamResponse.status} id=${endpoint.id} route=${matchedRoute.path} payment=refund-owed`,
@@ -255,7 +263,7 @@ export async function handleProxyRequest(
       'RESPONSE',
       `status=${upstreamResponse.status} id=${endpoint.id} route=${matchedRoute.path} payment=released`,
     )
-    await release(env, endpoint, txid, challengeId)
+    await release(env, endpoint, adapter, state)
     sanitized.headers.set(PAYMENT_STATUS_HEADER, 'released')
     return sanitized
   }
@@ -264,7 +272,7 @@ export async function handleProxyRequest(
     'RESPONSE',
     `status=${upstreamResponse.status} id=${endpoint.id} route=${matchedRoute.path} payment=consumed upstream=${redactUrl(upstreamUrl)}`,
   )
-  const bookkeeping = consume(env, endpoint, txid)
+  const bookkeeping = consume(env, endpoint, adapter, state)
   if (waitUntil) {
     waitUntil(bookkeeping)
   } else {
@@ -274,7 +282,7 @@ export async function handleProxyRequest(
   return result.withReceipt(sanitized)
 }
 
-async function recordTempoRefund(
+async function recordRefund(
   env: Bindings,
   endpoint: PimpEndpoint,
   details: {
@@ -320,24 +328,25 @@ function readReceiptReference(response: Response) {
 async function release(
   env: Bindings,
   endpoint: PimpEndpoint,
-  txid: string | undefined,
-  challengeId: string | undefined,
+  adapter: PaymentMethodAdapter,
+  state: PaymentRequestState,
 ) {
   try {
-    if (txid && challengeId) {
-      await releaseTxid(env, txid, challengeId)
-    }
+    await adapter.releaseClaim?.(env, state)
     await incrementReleasedCalls(env, endpoint.id)
   } catch (error) {
     logError('RELEASE', `failed id=${endpoint.id} error=${formatError(error)}`)
   }
 }
 
-async function consume(env: Bindings, endpoint: PimpEndpoint, txid: string | undefined) {
+async function consume(
+  env: Bindings,
+  endpoint: PimpEndpoint,
+  adapter: PaymentMethodAdapter,
+  state: PaymentRequestState,
+) {
   try {
-    if (txid) {
-      await finalizeTxid(env, txid)
-    }
+    await adapter.finalizeClaim?.(env, state)
   } catch (error) {
     logError('FINALIZE', `failed id=${endpoint.id} error=${formatError(error)}`)
   }
@@ -358,10 +367,10 @@ export function getUpstreamTimeoutMs(env: Pick<Bindings, 'PIMP_UPSTREAM_TIMEOUT_
 
 export function createChallengeState(parameters: {
   chargeRequest: PaymentCharge
-  endpoint: Pick<PimpEndpoint, 'id' | 'payment'>
+  endpoint: Pick<PimpEndpoint, 'id'>
   expiresAt: number
   issuedAt: number
-  paymentMethod?: ChallengeMethodId
+  paymentMethod: PaymentMethodId
   routePath: string
 }): ChallengeState {
   const { chargeRequest, endpoint, expiresAt, issuedAt, routePath } = parameters
@@ -370,7 +379,7 @@ export function createChallengeState(parameters: {
     expiresAt,
     issuedAt,
     routePath,
-    paymentMethod: parameters.paymentMethod ?? endpoint.payment.method,
+    paymentMethod: parameters.paymentMethod,
     chargeRequest,
   }
 }

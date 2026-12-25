@@ -1,6 +1,7 @@
 import { logError, logStage, logSuccess, logWarn } from './log.js'
-import { getPaymentAdapter } from './payments/index.js'
-import { matchRoutePrice } from './registry.js'
+import { usdcBaseAdapter } from './payments/usdc-base.js'
+import type { TxidPaymentAdapter } from './payments/types.js'
+import { matchRoutePrice } from './routes.js'
 import { claimTxid, getChallenge, getChallengeTtlSeconds, isSpent } from './replay.js'
 import {
   LEGACY_USDC_BASE_METHOD,
@@ -19,6 +20,7 @@ export type ConsumePaymentResult =
   | { txid: string; valid: true }
 
 export async function validateAndConsumePayment(parameters: {
+  adapter?: TxidPaymentAdapter
   challengeId: string
   endpoint: PimpEndpoint
   env: Bindings
@@ -39,6 +41,7 @@ export async function validateAndConsumePayment(parameters: {
   }
 
   const resolution = resolvePaymentVerification({
+    adapter: parameters.adapter,
     challenge: await getChallenge(env, challengeId),
     endpoint,
     env,
@@ -93,6 +96,7 @@ export async function validateAndConsumePayment(parameters: {
 }
 
 export function resolvePaymentVerification(parameters: {
+  adapter?: TxidPaymentAdapter
   challenge: ChallengeState | LegacyChallengeState | null
   endpoint: PimpEndpoint
   env?: Pick<Bindings, 'PIMP_CHALLENGE_TTL_SECONDS' | 'USDC_BASE_REFERENCE_MODE'>
@@ -100,7 +104,7 @@ export function resolvePaymentVerification(parameters: {
 }):
   | {
       ok: true
-      adapter: ReturnType<typeof getPaymentAdapter>
+      adapter: TxidPaymentAdapter
       chargeRequest: PaymentCharge
       issuedAt: number
       matchedRoute: NonNullable<ReturnType<typeof matchRoutePrice>>
@@ -135,7 +139,8 @@ export function resolvePaymentVerification(parameters: {
     return { ok: false, error: 'challenge route mismatch' }
   }
 
-  const adapter = getPaymentAdapter(endpoint.payment.method)
+  const adapter: TxidPaymentAdapter = parameters.adapter ?? usdcBaseAdapter
+  const entry = endpoint.payments.find((candidate) => candidate.method === adapter.method)
   // States stored before the rename say `usdc-base`; they are the same method.
   const challengeMethod =
     'paymentMethod' in challenge && (challenge.paymentMethod as string) === LEGACY_USDC_BASE_METHOD
@@ -143,12 +148,15 @@ export function resolvePaymentVerification(parameters: {
       : 'paymentMethod' in challenge
         ? challenge.paymentMethod
         : undefined
-  if (challengeMethod !== undefined && challengeMethod !== endpoint.payment.method) {
+  if (!entry || (challengeMethod !== undefined && challengeMethod !== adapter.method)) {
     return { ok: false, error: 'challenge payment method mismatch' }
   }
 
   const chargeRequest = adapter.buildChargeRequest(endpoint, matchedRoute, parameters.env)
-  const storedChargeRequest = toStoredChargeRequest(challenge, endpoint)
+  const storedChargeRequest =
+    'paymentMethod' in challenge
+      ? challenge.chargeRequest
+      : (adapter.storedChargeFromLegacyState?.(challenge, endpoint) ?? null)
   if (!storedChargeRequest || !adapter.matchesStoredChargeRequest(storedChargeRequest, chargeRequest)) {
     return { ok: false, error: 'challenge payment details mismatch' }
   }
@@ -162,30 +170,5 @@ export function resolvePaymentVerification(parameters: {
         ? challenge.issuedAt
         : challenge.expiresAt - getChallengeTtlSeconds(parameters.env ?? {}) * 1000,
     matchedRoute,
-  }
-}
-
-function toStoredChargeRequest(
-  challenge: ChallengeState | LegacyChallengeState,
-  endpoint: Pick<PimpEndpoint, 'id' | 'payment'>,
-): PaymentCharge | null {
-  if ('paymentMethod' in challenge) {
-    return challenge.chargeRequest
-  }
-
-  if (endpoint.payment.method !== 'usdcbase') {
-    return null
-  }
-
-  return {
-    amount: challenge.expectedAmount,
-    currency: 'usdc',
-    recipient: challenge.expectedRecipient,
-    description: `Proxy access for ${endpoint.id}${challenge.routePath}`,
-    methodDetails: {
-      chainId: endpoint.payment.chainId,
-      network: endpoint.payment.network,
-      token: endpoint.payment.token,
-    },
   }
 }

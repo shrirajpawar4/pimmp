@@ -3,7 +3,7 @@ import { describe, it } from 'node:test'
 import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 import { getAddress } from 'viem'
 
-import { getPaymentAdapter } from '../src/payments/index.js'
+import { usdcBaseAdapter } from '../src/payments/index.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { createWalletOwner } from '../src/registry.js'
 
@@ -17,7 +17,7 @@ describe('payment adapters', () => {
       id: 'endpoint-1',
       originUrl: 'https://api.example.com',
       owner: createWalletOwner(payment),
-      payment,
+      payments: [payment],
       routePricesAtomic: {
         '/search': '10000',
       },
@@ -25,7 +25,7 @@ describe('payment adapters', () => {
       upstreamQuery: {},
     }
 
-    const adapter = getPaymentAdapter(endpoint.payment.method)
+    const adapter = usdcBaseAdapter
     assert.deepEqual(
       adapter.buildChargeRequest(endpoint, { path: '/search', priceAtomic: '10000' }),
       {

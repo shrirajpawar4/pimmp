@@ -5,6 +5,8 @@
  *   npx tsx scripts/enable-tempo.ts <endpointId> [recipient] [--apply]
  *   npx tsx scripts/enable-tempo.ts <endpointId> --disable [--apply]
  *
+ * Edits the endpoint's `payments` list (adds, replaces or removes the tempo entry) and keeps the legacy
+ * `payment.tempo` mirror in sync; older records without `payments` only get `payment.tempo` updated.
  * `recipient` defaults to the endpoint's usdcbase recipient. KV is reached through the
  * Cloudflare REST API; required environment:
  *   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, ENDPOINTS_KV_NAMESPACE_ID

@@ -2,6 +2,8 @@ import { Credential, Receipt } from 'mppx'
 
 import { validateAndConsumePayment } from './payment.js'
 import { logWarn } from './log.js'
+import { getPaymentEntry } from './payments/index.js'
+import { usdcBaseAdapter } from './payments/usdc-base.js'
 import { LEGACY_USDC_BASE_METHOD, type Bindings, type PimpEndpoint } from './types.js'
 
 /**
@@ -44,11 +46,18 @@ export async function acceptLegacyUsdcBaseCredential(
 ): Promise<LegacyUsdcBaseAcceptance | null> {
   const credential = readLegacyUsdcBaseCredential(request)
   if (!credential) return null
+  if (!getPaymentEntry(endpoint, 'usdcbase')) return null
   const txid = (credential.payload as { txid?: unknown }).txid
   if (typeof txid !== 'string') return null
 
   const challengeId = credential.challenge.id
-  const result = await validateAndConsumePayment({ challengeId, endpoint, env, txid })
+  const result = await validateAndConsumePayment({
+    adapter: usdcBaseAdapter,
+    challengeId,
+    endpoint,
+    env,
+    txid,
+  })
   if (!result.valid) {
     logWarn('LEGACY', `rejected usdc-base credential id=${endpoint.id} challenge=${challengeId} error=${result.error}`)
     return null

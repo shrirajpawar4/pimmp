@@ -1,48 +1,27 @@
-import type { Method } from 'mppx'
+import { Credential } from 'mppx'
 import { Mppx } from 'mppx/server'
 import { sha256 } from 'viem'
 
-import { validateAndConsumePayment } from './payment.js'
-import { getPaymentAdapter } from './payments/index.js'
-import {
-  type TempoConfig,
-  type TempoMethodFactory,
-  type TempoRouteOptions,
-  buildTempoCharge,
-  createTempoServerMethod,
-  getTempoConfig,
-  getTempoOfferRecipient,
-} from './payments/tempo.js'
-import { getChallenge, getChallengeTtlSeconds, getRedis } from './replay.js'
-import { createTempoReplayStore } from './tempo-store.js'
-import type { Bindings, MatchedRoute, PaymentCharge, PimpEndpoint } from './types.js'
+import { getActivePaymentEntries, getPaymentAdapter } from './payments/index.js'
+import type {
+  PaymentHandlerDeps,
+  PaymentOffer,
+  PaymentRequestState,
+} from './payments/types.js'
+import { getChallengeTtlSeconds } from './replay.js'
+import type { Bindings, MatchedRoute, PimpEndpoint } from './types.js'
 
-export type PaymentRequestState = {
-  /** Set to the normalized (lowercase) txid once verification succeeded and the txid was claimed. */
-  challengeId?: string
-  txid?: string
-  /** Set once mppx has broadcast and confirmed a Tempo charge for this request. */
-  tempo?: { challengeId?: string; payer?: string; reference?: string }
-  /**
-   * True only when THIS request completed a new Tempo settlement. mppx answers a re-sent
-   * credential with the recovered receipt (200) without settling again; that must not deliver.
-   */
-  tempoSettledNow?: boolean
-}
-
-export type PaymentHandlerDeps = {
-  /** Test seam: replaces the real mppx tempo method (which talks to Tempo RPC). */
-  createTempoMethod?: TempoMethodFactory
-}
+export { getTempoRedis } from './tempo-store.js'
+export type { PaymentHandlerDeps, PaymentRequestState } from './payments/types.js'
 
 export type PaymentResult =
   | { challenge: Response; status: 402 }
   | { challenge?: unknown; status: 200; withReceipt: (response: Response) => Response }
 
-export type TempoOffer = {
-  charge: PaymentCharge
-  config: TempoConfig
-  route: TempoRouteOptions
+export type PreparedCharge = {
+  handler: (request: Request) => Promise<PaymentResult>
+  /** One per active entry, in the endpoint's configured order. */
+  offers: PaymentOffer[]
 }
 
 export function createPaymentHandler(
@@ -51,107 +30,71 @@ export function createPaymentHandler(
   realm: string,
   deps: PaymentHandlerDeps = {},
 ) {
-  const adapter = getPaymentAdapter(endpoint.payment.method)
   const state: PaymentRequestState = {}
-  const methods: Method.AnyServer[] = [
-    adapter.createServerMethod(env, async ({ challengeId, txid }) => {
-      const result = await validateAndConsumePayment({
-        challengeId,
-        endpoint,
-        env,
-        txid,
-      })
-      if (!result.valid) {
-        return { txid, valid: false }
-      }
-      state.challengeId = challengeId
-      state.txid = result.txid
-      return { txid: result.txid, valid: true }
-    }) as Method.AnyServer,
-  ]
-
-  const tempoRecipient = getTempoOfferRecipient(env, endpoint)
-  const tempoConfig = tempoRecipient ? getTempoConfig(env) : null
-  if (tempoRecipient && tempoConfig) {
-    const createTempoMethod = deps.createTempoMethod ?? createTempoServerMethod
-    methods.push(
-      createTempoMethod({
-        config: tempoConfig,
-        hooks: {
-          async assertChallenge(challengeId) {
-            const challenge = await getChallenge(env, challengeId)
-            if (
-              !challenge ||
-              !('paymentMethod' in challenge) ||
-              challenge.paymentMethod !== 'tempo' ||
-              challenge.endpointId !== endpoint.id ||
-              challenge.expiresAt < Date.now()
-            ) {
-              throw new Error('challenge not found, expired or not a tempo challenge')
-            }
-            state.tempo = { ...state.tempo, challengeId }
-          },
-          onPaymentSuccess({ payer, reference }) {
-            state.tempo = { ...state.tempo, payer, reference }
-          },
-          onSettled() {
-            state.tempoSettledNow = true
-          },
-        },
-        recipient: tempoRecipient,
-        store: createTempoReplayStore(getTempoRedis(env)),
-      }),
-    )
+  const active = getActivePaymentEntries(env, endpoint)
+  if (active.length === 0) {
+    throw new Error(`endpoint ${endpoint.id} has no active payment method`)
   }
-
+  const methods = active.map(({ adapter, entry }) =>
+    adapter.createServerMethod({ deps, endpoint, entry, env, state }),
+  )
   const mppx = Mppx.create({
     methods: methods as never,
     realm,
     secretKey: resolveChallengeSecret(env.PIMP_SECRET),
-  }) as unknown as {
-    charge(options: PaymentCharge): (request: Request) => Promise<PaymentResult>
-    compose(
-      ...entries: [string, unknown][]
-    ): (request: Request) => Promise<PaymentResult>
+  }) as unknown as Record<
+    string,
+    (options: Record<string, unknown>) => (request: Request) => Promise<PaymentResult>
+  > & {
+    compose(...entries: [string, unknown][]): (request: Request) => Promise<PaymentResult>
   }
 
-  /** Builds the request handler: usdcbase alone, or usdcbase then tempo composed in one 402. */
-  function charge(parameters: {
-    matchedRoute: MatchedRoute
-    usdcBaseRequest: PaymentCharge
-  }): { handler: (request: Request) => Promise<PaymentResult>; tempo: TempoOffer | null } {
+  /** Builds the request handler for every active offer: one method alone, or several composed in one 402. */
+  function charge({ matchedRoute }: { matchedRoute: MatchedRoute }): PreparedCharge {
     // mppx's own expiry must equal the lifetime of our stored challenge state, otherwise a
     // credential could be accepted by mppx after our state is gone (or the reverse).
     const expires = new Date(Date.now() + getChallengeTtlSeconds(env) * 1000).toISOString()
-    const usdcBaseRequest = { ...parameters.usdcBaseRequest, expires } as PaymentCharge
-    if (!tempoRecipient || !tempoConfig) {
-      return { handler: mppx.charge(usdcBaseRequest), tempo: null }
+    const offers = active.map(({ adapter, entry }) =>
+      adapter.buildOffer({ endpoint, entry, env, matchedRoute }),
+    )
+    const key = (offer: PaymentOffer) => `${offer.method}/${offer.intent}`
+    const [only] = offers
+    if (offers.length === 1 && only) {
+      // compose() rebuilds the 402 (headers, unmatched-credential dispatch): keep the single-method handler.
+      return { handler: mppx[key(only)]!({ ...only.mppxRequest, expires }), offers }
     }
-    const built = buildTempoCharge(endpoint, parameters.matchedRoute, tempoConfig, tempoRecipient)
     return {
       handler: mppx.compose(
-        ['usdcbase/charge', usdcBaseRequest],
-        ['tempo/charge', { ...built.route, expires }],
+        ...offers.map((offer) => [key(offer), { ...offer.mppxRequest, expires }] as [string, unknown]),
       ),
-      tempo: { charge: built.charge, config: tempoConfig, route: built.route },
+      offers,
     }
   }
 
   return { charge, state }
 }
 
-/** @internal exported for tests. */
-export function getTempoRedis(env: Bindings) {
-  const redis = getRedis(env)
-  return {
-    del: (...keys: string[]) => redis.del(...keys),
-    eval: (script: string, keys: string[], args: string[]) => redis.eval(script, keys, args),
-    get: (key: string) => redis.get(key),
-    set: (key: string, value: string, options?: { nx?: boolean; px?: number; pxat?: number }) => {
-      if (options?.nx && options.pxat) return redis.set(key, value, { nx: true, pxat: options.pxat })
-      if (options?.px) return redis.set(key, value, { px: options.px })
-      return redis.set(key, value)
-    },
+/**
+ * @internal Which offer a 200 belongs to. Hooks set `verifiedMethod`; mppx's expired-credential replay
+ * recovery answers 200 without calling them, so fall back to the credential's method, but only for
+ * adapters that declare `isRecoveredReplay` (they will answer 409). Otherwise null: fail closed.
+ */
+export function resolveVerifiedOffer(
+  request: Request,
+  state: PaymentRequestState,
+  offers: PaymentOffer[],
+): PaymentOffer | null {
+  if (state.verifiedMethod) {
+    return offers.find((offer) => offer.method === state.verifiedMethod) ?? null
+  }
+  const header = request.headers.get('authorization')
+  if (!header) return null
+  try {
+    const method = Credential.deserialize(header).challenge.method
+    const offer = offers.find((candidate) => candidate.method === method)
+    return offer && getPaymentAdapter(offer.method).isRecoveredReplay ? offer : null
+  } catch {
+    return null
   }
 }
 

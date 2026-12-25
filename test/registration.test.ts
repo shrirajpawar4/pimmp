@@ -203,7 +203,7 @@ describe('usdcbase reference mode', () => {
     id: 'e1',
     originUrl: 'https://api.example.com',
     owner: createWalletOwner(payment),
-    payment,
+    payments: [payment],
     upstreamHeaders: {},
     upstreamQuery: {},
   }
