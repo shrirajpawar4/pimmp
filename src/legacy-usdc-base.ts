@@ -1,6 +1,7 @@
 import { Credential, Receipt } from 'mppx'
 
 import { validateAndConsumePayment } from './payment.js'
+import { getChallenge } from './replay.js'
 import { logWarn } from './log.js'
 import { getPaymentEntry } from './payments/index.js'
 import { usdcBaseAdapter } from './payments/usdc-base.js'
@@ -43,6 +44,7 @@ export async function acceptLegacyUsdcBaseCredential(
   request: Request,
   env: Bindings,
   endpoint: PimpEndpoint,
+  routePath: string,
 ): Promise<LegacyUsdcBaseAcceptance | null> {
   const credential = readLegacyUsdcBaseCredential(request)
   if (!credential) return null
@@ -51,6 +53,13 @@ export async function acceptLegacyUsdcBaseCredential(
   if (typeof txid !== 'string') return null
 
   const challengeId = credential.challenge.id
+  // No HMAC binds this credential to the request, so the stored route must be the requested one:
+  // otherwise a quote for a cheap route would buy a dearer one.
+  const stored = await getChallenge(env, challengeId)
+  if (stored && stored.routePath !== routePath) {
+    logWarn('LEGACY', `rejected usdc-base credential id=${endpoint.id} challenge=${challengeId} error=challenge route mismatch`)
+    return null
+  }
   const result = await validateAndConsumePayment({
     adapter: usdcBaseAdapter,
     challengeId,

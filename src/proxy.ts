@@ -113,7 +113,7 @@ export async function handleProxyRequest(
   const { charge, state } = createPaymentHandler(env, endpoint, url.host, deps)
   const { handler, offers } = charge({ matchedRoute })
   // Transition shim (remove after 2027-01-31): credentials for challenges issued as `usdc-base`.
-  const legacy = await acceptLegacyUsdcBaseCredential(request, env, endpoint)
+  const legacy = await acceptLegacyUsdcBaseCredential(request, env, endpoint, matchedRoute.path)
   if (legacy) {
     state.verifiedMethod = 'usdcbase'
     state.challengeId = legacy.challengeId
