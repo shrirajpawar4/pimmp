@@ -12,6 +12,7 @@ import {
   normalizeRoutePath,
   validateDestinationWallet,
   validateOriginUrl,
+  updateEndpointEvmOffer,
 } from '../src/registry.js'
 
 describe('registry validation', () => {
@@ -174,6 +175,67 @@ describe('registry validation', () => {
     })
   })
 })
+
+describe('updateEndpointEvmOffer', () => {
+  const recipient = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
+  const other = getAddress('0x2222222222222222222222222222222222222222')
+  const usdc = createDefaultUsdcBasePayment(recipient)
+  const base = {
+    callCount: 3,
+    createdAt: 1,
+    id: 'e1',
+    originUrl: 'https://api.example.com',
+    routePricesAtomic: { '/search': '10000' },
+    upstreamHeaders: { authorization: { ciphertext: 'c', iv: 'i' } },
+  }
+  const shapes: Array<[string, Record<string, unknown>]> = [
+    ['payments list', { ...base, payments: [usdc, { method: 'future', extra: 1 }], payment: usdc }],
+    ['legacy payment', { ...base, payment: { ...usdc, tempo: { recipient: other } } }],
+    ['destinationWallet', { ...base, destinationWallet: recipient }],
+  ]
+
+  for (const [name, record] of shapes) {
+    it(`adds, replaces and removes the offer on a ${name} record`, async () => {
+      console.log = () => {}
+      try {
+        const kv = createKvNamespace({ e1: JSON.stringify(record) })
+        const read = async () => JSON.parse((await kv.get('e1'))!)
+
+        const dry = await updateEndpointEvmOffer(kv, 'e1', { apply: false, recipient: true })
+        assert.deepEqual(dry, { before: undefined, after: { recipient } })
+        assert.deepEqual(await read(), record)
+
+        await updateEndpointEvmOffer(kv, 'e1', { apply: true, recipient: true })
+        const replaced = await updateEndpointEvmOffer(kv, 'e1', { apply: true, recipient: other })
+        assert.deepEqual(replaced, { before: { recipient }, after: { recipient: other } })
+        const added = await read()
+        assert.deepEqual(added.payments.filter((e: { method: string }) => e.method === 'evm'), [
+          { method: 'evm', recipient: other },
+        ])
+        assert.equal(added.payments[0].method, 'usdcbase')
+        assert.deepEqual(added.upstreamHeaders, base.upstreamHeaders)
+        assert.equal(added.callCount, 3)
+        assert.equal(added.payment.method, 'usdcbase')
+        if (name === 'payments list') assert.deepEqual(added.payments[1], { method: 'future', extra: 1 })
+        if (name === 'legacy payment') assert.deepEqual(added.payment.tempo, { recipient: other })
+
+        await updateEndpointEvmOffer(kv, 'e1', { apply: true, recipient: null })
+        const removed = await read()
+        assert.equal(removed.payments.some((e: { method: string }) => e.method === 'evm'), false)
+      } finally {
+        console.log = originalLog
+      }
+    })
+  }
+
+  it('rejects unknown endpoints and invalid recipients', async () => {
+    const kv = createKvNamespace({ e1: JSON.stringify({ ...base, payments: [usdc] }) })
+    await assert.rejects(updateEndpointEvmOffer(kv, 'nope', { apply: true, recipient: true }), /not found/)
+    await assert.rejects(updateEndpointEvmOffer(kv, 'e1', { apply: true, recipient: '0x1' }), /x402\.recipient/)
+  })
+})
+
+const originalLog = console.log
 
 function createEnv(endpoints: KVNamespace) {
   return {

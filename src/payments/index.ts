@@ -5,6 +5,7 @@ import type {
   PaymentMethodId,
   PimpEndpoint,
 } from '../types.js'
+import { evmAdapter } from './evm.js'
 import { tempoAdapter } from './tempo.js'
 import type { PaymentMethodAdapter } from './types.js'
 import { usdcBaseAdapter } from './usdc-base.js'
@@ -13,6 +14,7 @@ import { usdcBaseAdapter } from './usdc-base.js'
 const PAYMENT_METHOD_ADAPTERS = {
   usdcbase: usdcBaseAdapter,
   tempo: tempoAdapter,
+  evm: evmAdapter,
 } satisfies { [M in PaymentMethodId]: PaymentMethodAdapter<M> }
 
 export type PaymentAdapterMap = typeof PAYMENT_METHOD_ADAPTERS
@@ -21,9 +23,13 @@ export function getPaymentAdapter<M extends PaymentMethodId>(method: M): Payment
   return PAYMENT_METHOD_ADAPTERS[method]
 }
 
-/** `usdc-base` (the pre-rename id) maps to `usdcbase`; everything else is returned unchanged. */
+/**
+ * `usdc-base` (the pre-rename id) maps to `usdcbase` and `x402` to `evm`; everything else is
+ * returned unchanged.
+ */
 export function normalizePaymentMethodId(method: string): string {
-  return method === 'usdc-base' ? 'usdcbase' : method
+  if (method === 'usdc-base') return 'usdcbase'
+  return method === 'x402' ? 'evm' : method
 }
 
 export function isKnownPaymentMethod(method: string): method is PaymentMethodId {
@@ -65,10 +71,12 @@ export function getPaymentEntry<M extends PaymentMethodId>(
 
 export { usdcBaseAdapter } from './usdc-base.js'
 export { tempoAdapter } from './tempo.js'
+export { evmAdapter } from './evm.js'
 export type {
   PaymentHandlerDeps,
   PaymentMethodAdapter,
   PaymentOffer,
+  PaymentRejection,
   PaymentRequestState,
   TxidPaymentAdapter,
   VerifyTransferResult,

@@ -4,7 +4,11 @@ import { parseOptionalPositiveInteger } from './config.js'
 import { acceptLegacyUsdcBaseCredential } from './legacy-usdc-base.js'
 import { describeQuery, logError, logStage, logSuccess, logWarn, redactUrl } from './log.js'
 import { getActivePaymentEntries, getPaymentAdapter } from './payments/index.js'
-import type { PaymentMethodAdapter, PaymentRequestState } from './payments/types.js'
+import type {
+  PaymentMethodAdapter,
+  PaymentRejection,
+  PaymentRequestState,
+} from './payments/types.js'
 import { validateOriginUrl } from './registry.js'
 import {
   checkRateLimit,
@@ -13,8 +17,10 @@ import {
   incrementPaidCalls,
   incrementReleasedCalls,
   recordRefundOwed,
+  recordUnknownSettlement,
   storeChallenge,
   type RefundOwedRecord,
+  type UnknownSettlementRecord,
 } from './replay.js'
 import type {
   Bindings,
@@ -50,6 +56,11 @@ const STRIPPED_REQUEST_HEADERS = [
   'cookie',
   'forwarded',
   'host',
+  // Payment credentials are for this gateway; the upstream must never receive them.
+  'payment-authorization',
+  'payment-signature',
+  'sign-in-with-x',
+  'x-payment',
   'true-client-ip',
   'x-real-ip',
   ...HOP_BY_HOP,
@@ -113,6 +124,13 @@ export async function handleProxyRequest(
     : await handler(request)
 
   if (result.status === 402) {
+    // Checked first: these credentials must never be answered with a new payment challenge.
+    if (state.rejection) {
+      return rejectionResponse(env, endpoint, state.rejection, {
+        charge: offers.find((offer) => offer.method === 'evm')?.storedCharge,
+        route: matchedRoute.path,
+      })
+    }
     // mppx answers internal verification errors with a non-402 response (e.g. 500). There is no
     // challenge to store in that case; fail closed by returning it untouched.
     if (result.challenge.status !== 402) {
@@ -282,6 +300,61 @@ export async function handleProxyRequest(
   return result.withReceipt(sanitized)
 }
 
+/** Answers a credential that must not be met with another 402 (which would invite a second payment). */
+async function rejectionResponse(
+  env: Bindings,
+  endpoint: PimpEndpoint,
+  rejection: PaymentRejection,
+  details: { charge?: PaymentCharge; route: string },
+) {
+  if (rejection.kind === 'replayed') {
+    logWarn('REPLAY', `payment already used id=${endpoint.id}`)
+    return jsonResponse({ error: 'payment already used', payment: 'consumed' }, 409, {
+      [PAYMENT_STATUS_HEADER]: 'consumed',
+    })
+  }
+  if (rejection.kind === 'unavailable') {
+    logError('VERIFY', `payment service unavailable id=${endpoint.id}`)
+    return jsonResponse({ error: 'payment service temporarily unavailable' }, 503, {
+      'retry-after': '5',
+    })
+  }
+
+  const { authorization, reference } = rejection
+  logError(
+    'SETTLE',
+    `unconfirmed id=${endpoint.id} route=${details.route} payer=${authorization.payer} nonce=${authorization.nonce} tx=${reference ?? 'unknown'}`,
+  )
+  if (details.charge) {
+    const record: UnknownSettlementRecord = {
+      amountAtomic: details.charge.amount,
+      at: new Date().toISOString(),
+      currency: details.charge.currency,
+      nonce: authorization.nonce,
+      payer: authorization.payer,
+      recipient: details.charge.recipient,
+      route: details.route,
+      ...(reference ? { transaction: reference } : {}),
+      validBefore: authorization.validBefore,
+    }
+    try {
+      await recordUnknownSettlement(env, endpoint.id, record)
+    } catch (error) {
+      logError('SETTLE', `record failed id=${endpoint.id} error=${formatError(error)} record=${JSON.stringify(record)}`)
+    }
+  }
+  return jsonResponse(
+    {
+      error: 'payment settlement unconfirmed',
+      payment: 'unknown',
+      message: 'do not pay again; check the authorization on chain',
+      ...(reference ? { transaction: reference } : {}),
+    },
+    503,
+    { [PAYMENT_STATUS_HEADER]: 'settlement-unknown' },
+  )
+}
+
 async function recordRefund(
   env: Bindings,
   endpoint: PimpEndpoint,
@@ -446,6 +519,10 @@ export function sanitizeUpstreamResponse(response: Response) {
   const headers = new Headers(response.headers)
   headers.delete('set-cookie')
   headers.delete('set-cookie2')
+  // Only the gateway may report payment results on its origin; `withReceipt` sets the real ones.
+  headers.delete('payment-required')
+  headers.delete('payment-response')
+  headers.delete('payment-receipt')
   for (const name of HOP_BY_HOP) {
     headers.delete(name)
   }

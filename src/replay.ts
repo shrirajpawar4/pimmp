@@ -102,12 +102,45 @@ export function refundListKey(endpointId: string) {
   return `pimpp:refunds:${endpointId}`
 }
 
-/** Newest-first list of settled Tempo payments whose delivery failed. Capped, no TTL. */
+/** Newest-first list of settled (Tempo, x402) payments whose delivery failed. Capped, no TTL. */
 export async function recordRefundOwed(env: Bindings, endpointId: string, record: RefundOwedRecord) {
   const key = refundListKey(endpointId)
   const redis = getRedis(env)
   await redis.lpush(key, JSON.stringify(record))
   await redis.ltrim(key, 0, MAX_REFUND_RECORDS - 1)
+}
+
+export const MAX_UNKNOWN_SETTLEMENT_RECORDS = 1000
+
+export type UnknownSettlementRecord = {
+  amountAtomic: string
+  at: string
+  currency: string
+  nonce: string
+  payer: string
+  recipient: string
+  route: string
+  transaction?: string
+  validBefore: string
+}
+
+export function unknownSettlementListKey(endpointId: string) {
+  return `pimpp:settlements-unknown:${endpointId}`
+}
+
+/**
+ * Newest-first list of settlements whose outcome the facilitator did not confirm. Separate from
+ * the refunds list so a facilitator outage cannot push real refund records out of it.
+ */
+export async function recordUnknownSettlement(
+  env: Bindings,
+  endpointId: string,
+  record: UnknownSettlementRecord,
+) {
+  const key = unknownSettlementListKey(endpointId)
+  const redis = getRedis(env)
+  await redis.lpush(key, JSON.stringify(record))
+  await redis.ltrim(key, 0, MAX_UNKNOWN_SETTLEMENT_RECORDS - 1)
 }
 
 export async function getCallCounts(env: Bindings, endpointId: string) {

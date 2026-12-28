@@ -13,8 +13,20 @@ import type {
   RegisterPaymentEntryInput,
 } from '../types.js'
 import type { TempoMethodFactory } from './tempo.js'
+import type { X402SettleClient } from './x402-facilitator.js'
 
 export type VerifyTransferResult = { error?: string; valid: boolean }
+
+/** Set when a credential must be answered with something other than a new 402. */
+export type PaymentRejection =
+  | { kind: 'replayed' }
+  | { kind: 'unavailable' }
+  | {
+      kind: 'settlement-unknown'
+      /** `payer` is needed to look the authorization up on chain: `authorizationState(payer, nonce)`. */
+      authorization: { nonce: string; payer: string; validBefore: string }
+      reference?: string
+    }
 
 /** Per-request facts written by the method that verified the credential. */
 export type PaymentRequestState = {
@@ -28,10 +40,14 @@ export type PaymentRequestState = {
   reference?: string
   /** True only when THIS request completed a new settlement (vs mppx replay recovery). */
   settledNow?: boolean
+  rejection?: PaymentRejection
 }
 
 /** Test seams. */
-export type PaymentHandlerDeps = { createTempoMethod?: TempoMethodFactory }
+export type PaymentHandlerDeps = {
+  createTempoMethod?: TempoMethodFactory
+  x402Client?: X402SettleClient
+}
 
 export type PaymentOffer = {
   method: PaymentMethodId

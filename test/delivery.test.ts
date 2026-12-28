@@ -315,6 +315,34 @@ describe('header filtering', () => {
     assert.equal(headers.get('x-api-key'), 'k')
   })
 
+  it('strips payment credential headers but keeps configured upstream headers', () => {
+    const request = new Request(`${URL_BASE}/search`, {
+      headers: {
+        'payment-authorization': 'a',
+        'payment-signature': 'b',
+        'sign-in-with-x': 'c',
+        'x-payment': 'd',
+      },
+    })
+    const stripped = buildProxyHeaders(request, 'pimpp.test', {})
+    for (const name of ['payment-authorization', 'payment-signature', 'sign-in-with-x', 'x-payment']) {
+      assert.equal(stripped.get(name), null)
+    }
+    const configured = buildProxyHeaders(request, 'pimpp.test', { 'x-payment': 'owner' })
+    assert.equal(configured.get('x-payment'), 'owner')
+  })
+
+  it('removes payment response headers forged by the upstream', () => {
+    const response = sanitizeUpstreamResponse(
+      new Response('ok', {
+        headers: { 'payment-receipt': 'r', 'payment-required': 'q', 'payment-response': 's' },
+      }),
+    )
+    for (const name of ['payment-receipt', 'payment-required', 'payment-response']) {
+      assert.equal(response.headers.get(name), null)
+    }
+  })
+
   it('removes set-cookie from responses and adds nosniff and CSP sandbox', async () => {
     const upstream = new Response('<script>alert(1)</script>', {
       headers: {

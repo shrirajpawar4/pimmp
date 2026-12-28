@@ -18,7 +18,13 @@ export type TempoPaymentEntry = {
   recipient: string
 }
 
-export type EndpointPaymentEntry = UsdcBasePaymentEntry | TempoPaymentEntry
+export type EvmPaymentEntry = {
+  method: 'evm'
+  /** EVM address receiving USDC. Network and token come from X402_NETWORK per request. */
+  recipient: string
+}
+
+export type EndpointPaymentEntry = UsdcBasePaymentEntry | TempoPaymentEntry | EvmPaymentEntry
 /** Union of registered adapter ids; src/payments/index.ts enforces an adapter for each via `satisfies`. */
 export type PaymentMethodId = EndpointPaymentEntry['method']
 export type PaymentEntryFor<M extends PaymentMethodId> = Extract<EndpointPaymentEntry, { method: M }>
@@ -119,7 +125,12 @@ export type RegisterUsdcBaseEntryInput = {
   token?: string
 }
 export type RegisterTempoEntryInput = { method: 'tempo'; recipient?: string }
-export type RegisterPaymentEntryInput = RegisterUsdcBaseEntryInput | RegisterTempoEntryInput
+/** `x402` is accepted as an alias and stored as `evm` (mppx fixes the wire method name). */
+export type RegisterEvmEntryInput = { method: 'evm' | 'x402'; recipient?: string }
+export type RegisterPaymentEntryInput =
+  | RegisterUsdcBaseEntryInput
+  | RegisterTempoEntryInput
+  | RegisterEvmEntryInput
 
 export type RegisterEndpointInput = {
   authHeader?: {
@@ -178,6 +189,9 @@ export interface MppService {
 
 export type Bindings = {
   BASE_RPC_URL: string
+  /** Worker secrets for the Coinbase facilitator; sent to api.cdp.coinbase.com only. */
+  CDP_API_KEY_ID?: string
+  CDP_API_KEY_SECRET?: string
   ENDPOINTS: KVNamespace
   GATEWAY_CACHE: KVNamespace
   GATEWAY_CACHE_KEY?: string
@@ -206,4 +220,7 @@ export type Bindings = {
   USDC_CONFIRMATION_BLOCKS?: string
   USDC_CONFIRMATION_POLL_ATTEMPTS?: string
   USDC_CONFIRMATION_POLL_INTERVAL_MS?: string
+  X402_ENABLED?: string
+  X402_FACILITATOR_URL?: string
+  X402_NETWORK?: string
 }

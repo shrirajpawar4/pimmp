@@ -249,6 +249,28 @@ describe('handleGateway', () => {
     assert.equal(await response.text(), 'upstream-ok')
   })
 
+  it('keeps forwarding payment headers to the upstream service', async () => {
+    let forwarded: string | null = null
+    globalThis.fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(String(input), init)
+      forwarded = request.headers.get('payment-signature')
+      return new Response('ok')
+    }
+
+    await handleGateway(
+      new Request('https://pimpp.dev/g/openai/models', {
+        headers: { 'payment-signature': 'sig-123' },
+      }),
+      createEnv({
+        GATEWAY_CACHE: createKvNamespace({
+          'gateway:services:v1': JSON.stringify(SAMPLE_SERVICES),
+        }),
+      }),
+    )
+
+    assert.equal(forwarded, 'sig-123')
+  })
+
   it('passes upstream 402 responses through unchanged', async () => {
     globalThis.fetch = async () =>
       new Response('payment required', {

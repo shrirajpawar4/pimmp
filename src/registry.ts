@@ -293,6 +293,56 @@ export function toLegacyPaymentMirror(entries: EndpointPaymentEntry[]): LegacyPa
 }
 
 /**
+ * Sets or clears the x402 (`evm`) offer on a stored endpoint (used by scripts/enable-x402.ts).
+ * Records without a `payments` list get one built from their old shape. The legacy `payment`
+ * mirror is rewritten; every other field, including entries this worker does not know, is kept.
+ * Writes only when `apply`.
+ */
+export async function updateEndpointEvmOffer(
+  kv: Pick<KVNamespace, 'get' | 'put'>,
+  id: string,
+  options: { apply: boolean; recipient: string | true | null },
+): Promise<{ after: unknown; before: unknown }> {
+  const raw = await kv.get(id)
+  if (!raw) throw new Error(`endpoint ${id} not found`)
+  const record = JSON.parse(raw) as RawStoredEndpoint
+  const list: Array<{ method: string } & Record<string, unknown>> = Array.isArray(record.payments)
+    ? record.payments
+    : normalizeStoredPayments(record)
+  const usdcEntry = list.find((entry) => normalizePaymentMethodId(entry.method) === 'usdcbase') as
+    | ({ recipient: string } & Record<string, unknown>)
+    | undefined
+  if (!usdcEntry) throw new Error(`endpoint ${id} does not have a usdcbase payment config`)
+
+  const isEvm = (entry: { method: string }) => normalizePaymentMethodId(entry.method) === 'evm'
+  const index = list.findIndex(isEvm)
+  const beforeEntry = index >= 0 ? (list[index] as unknown as { recipient: string }) : undefined
+  const before = beforeEntry ? { recipient: beforeEntry.recipient } : undefined
+
+  let payments: typeof list
+  let after: { recipient: string } | undefined
+  if (options.recipient === null) {
+    payments = list.filter((entry) => !isEvm(entry))
+  } else {
+    const recipient = options.recipient === true ? usdcEntry.recipient : options.recipient
+    if (!isAddress(recipient, { strict: false })) {
+      throw new Error('x402.recipient must be a valid EVM address')
+    }
+    after = { recipient: getAddress(recipient) }
+    const entry = { method: 'evm', recipient: after.recipient }
+    payments =
+      index >= 0
+        ? list.map((existing, position) => (position === index ? entry : existing))
+        : [...list, entry]
+  }
+  if (options.apply) {
+    const mirror = toLegacyPaymentMirror(normalizeStoredPayments({ ...record, payments }))
+    await kv.put(id, JSON.stringify({ ...record, payment: mirror, payments }))
+  }
+  return { after, before }
+}
+
+/**
  * Sets or clears the Tempo offer on a stored endpoint (used by scripts/enable-tempo.ts; the
  * gateway has no owner-authenticated update API). Records with a `payments` list get their tempo
  * entry replaced, appended or removed and the legacy `payment` mirror rewritten; older records
