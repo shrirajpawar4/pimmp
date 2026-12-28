@@ -2,7 +2,13 @@ import { Redis } from '@upstash/redis/cloudflare'
 
 import { parseOptionalPositiveInteger } from './config.js'
 import { logWarn } from './log.js'
-import type { Bindings, ChallengeState, LegacyChallengeState } from './types.js'
+import type {
+  Bindings,
+  ChallengeState,
+  LegacyChallengeState,
+  PaymentMethodId,
+  PaymentRecord,
+} from './types.js'
 
 export const DEFAULT_CHALLENGE_TTL_SECONDS = 300
 export const DEFAULT_SPENT_TTL_SECONDS = 60 * 60 * 24 * 30
@@ -13,6 +19,15 @@ export function getRedis(env: Bindings) {
   return new Redis({
     token: env.UPSTASH_REDIS_REST_TOKEN,
     url: env.UPSTASH_REDIS_REST_URL,
+  })
+}
+
+/** Returns stored strings untouched: console documents are compared and removed byte for byte. */
+export function getRawRedis(env: Bindings) {
+  return new Redis({
+    token: env.UPSTASH_REDIS_REST_TOKEN,
+    url: env.UPSTASH_REDIS_REST_URL,
+    automaticDeserialization: false,
   })
 }
 
@@ -53,7 +68,7 @@ export async function finalizeTxid(env: Bindings, txid: string) {
   return result === 'OK'
 }
 
-const RELEASE_SCRIPT =
+export const RELEASE_SCRIPT =
   "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 
 /** Deletes the spent marker only while it still holds this challenge's pending value. */
@@ -84,6 +99,36 @@ export async function incrementReleasedCalls(env: Bindings, endpointId: string) 
   await getRedis(env).incr(`calls_released:${endpointId}`)
 }
 
+export async function incrementRefundOwedCalls(env: Bindings, endpointId: string) {
+  await getRedis(env).incr(`calls_refund_owed:${endpointId}`)
+}
+
+export const MAX_PAYMENT_RECORDS = 500
+
+export function paymentListKey(endpointId: string) {
+  return `pimpp:payments:${endpointId}`
+}
+
+export function earningsKey(endpointId: string) {
+  return `pimpp:earnings:${endpointId}`
+}
+
+/**
+ * Newest-first payment history, plus running totals for delivered payments. Bookkeeping, not a
+ * ledger: a Worker that dies mid-request can miss one.
+ */
+export async function recordPayment(env: Bindings, endpointId: string, record: PaymentRecord) {
+  const transaction = getRedis(env).multi()
+  transaction.lpush(paymentListKey(endpointId), JSON.stringify(record))
+  transaction.ltrim(paymentListKey(endpointId), 0, MAX_PAYMENT_RECORDS - 1)
+  if (record.outcome === 'delivered') {
+    const key = earningsKey(endpointId)
+    transaction.hincrby(key, `${record.chainId}:${record.currency.toLowerCase()}`, Number(record.amountAtomic))
+    transaction.hsetnx(key, 'since', Date.now())
+  }
+  await transaction.exec()
+}
+
 export const MAX_REFUND_RECORDS = 1000
 
 export type RefundOwedRecord = {
@@ -95,7 +140,10 @@ export type RefundOwedRecord = {
   recipient: string
   reference?: string
   route: string
-  upstreamStatus: number | 'network'
+  upstreamStatus: number | 'network' | 'settlement-unknown'
+  /** Absent on records written before the console. */
+  chainId?: number
+  method?: PaymentMethodId
 }
 
 export function refundListKey(endpointId: string) {
@@ -122,6 +170,7 @@ export type UnknownSettlementRecord = {
   route: string
   transaction?: string
   validBefore: string
+  chainId?: number
 }
 
 export function unknownSettlementListKey(endpointId: string) {

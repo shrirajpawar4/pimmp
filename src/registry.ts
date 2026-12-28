@@ -3,6 +3,7 @@ import { getAddress, isAddress, parseUnits } from 'viem'
 import { z } from 'zod'
 
 import { parseOptionalIntegerInRange } from './config.js'
+import { getConsoleSelfHosts } from './console/config.js'
 import { decryptMap, encryptMap } from './crypto.js'
 import { DEFAULT_ROUTE_PATH, MAX_ROUTE_PATH_LENGTH, normalizeRoutePath } from './routes.js'
 import { logWarn } from './log.js'
@@ -149,7 +150,7 @@ export async function registerEndpoint(
   input: RegisterEndpointInput,
 ): Promise<RegisterEndpointResult> {
   const originUrl = validateOriginUrl(input.baseUrl ?? input.originUrl ?? '', {
-    selfHosts: [safeHostname(origin)],
+    selfHosts: [safeHostname(origin), ...getConsoleSelfHosts(env)],
   })
   const routePricesAtomic = normalizeRoutePrices(input, env)
   const fallbackPriceAtomic = !routePricesAtomic && input.priceUsdc ? normalizePrice(input.priceUsdc, env) : null
@@ -306,6 +307,7 @@ export async function updateEndpointEvmOffer(
   const raw = await kv.get(id)
   if (!raw) throw new Error(`endpoint ${id} not found`)
   const record = JSON.parse(raw) as RawStoredEndpoint
+  assertNotManaged(record, id)
   const list: Array<{ method: string } & Record<string, unknown>> = Array.isArray(record.payments)
     ? record.payments
     : normalizeStoredPayments(record)
@@ -357,6 +359,7 @@ export async function updateEndpointTempoOffer(
   const raw = await kv.get(id)
   if (!raw) throw new Error(`endpoint ${id} not found`)
   const record = JSON.parse(raw) as RawStoredEndpoint
+  assertNotManaged(record, id)
   const noUsdc = () => new Error(`endpoint ${id} does not have a usdcbase payment config`)
 
   if (Array.isArray(record.payments)) {
@@ -410,6 +413,13 @@ export async function updateEndpointTempoOffer(
     await kv.put(id, JSON.stringify({ ...record, payment }))
   }
   return { after: payment.tempo, before }
+}
+
+/** The Redis document is authoritative for console-managed endpoints: a KV write would be ignored. */
+function assertNotManaged(record: RawStoredEndpoint, id: string) {
+  if (typeof (record as { rev?: unknown }).rev === 'number') {
+    throw new Error(`endpoint ${id} is managed in the console; change it there`)
+  }
 }
 
 export function createWalletOwner(payment: { chainId: number; recipient: string }): EndpointOwner {
@@ -508,7 +518,7 @@ export function normalizeStoredPayments(raw: RawStoredEndpoint): EndpointPayment
   return []
 }
 
-async function hydrateEndpoint(env: Bindings, stored: RawStoredEndpoint): Promise<PimpEndpoint> {
+export async function hydrateEndpoint(env: Bindings, stored: RawStoredEndpoint): Promise<PimpEndpoint> {
   const payments = normalizeStoredPayments(stored)
   const owner = resolveStoredOwner(stored, payments)
   return {
@@ -525,7 +535,7 @@ async function hydrateEndpoint(env: Bindings, stored: RawStoredEndpoint): Promis
   }
 }
 
-function resolveStoredOwner(stored: RawStoredEndpoint, payments: EndpointPaymentEntry[]): EndpointOwner {
+export function resolveStoredOwner(stored: RawStoredEndpoint, payments: EndpointPaymentEntry[]): EndpointOwner {
   if (stored.owner) return stored.owner
   if (stored.payment) {
     return {
@@ -672,7 +682,7 @@ function isBlockedIPv4([a, b, c]: number[]) {
   return a >= 224
 }
 
-function getPriceBoundsAtomic(
+export function getPriceBoundsAtomic(
   env?: Pick<Bindings, 'PIMP_MAX_PRICE_USDC' | 'PIMP_MIN_PRICE_USDC'>,
 ) {
   const minUsdc = env?.PIMP_MIN_PRICE_USDC || '0.001'

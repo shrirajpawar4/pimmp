@@ -1,3 +1,5 @@
+import type { RefundOwedRecord, UnknownSettlementRecord } from './replay.js'
+
 export type EncryptedValue = {
   ciphertext: string
   iv: string
@@ -89,6 +91,53 @@ export type RawStoredEndpoint = Omit<StoredEndpoint, 'owner' | 'payment' | 'paym
   destinationWallet?: string
   payment?: { method: string; recipient?: string; chainId?: number; tempo?: TempoOfferConfig } & Record<string, unknown>
   payments?: Array<{ method: string } & Record<string, unknown>>
+}
+
+export type Pricing = { priceAtomic?: string; routePricesAtomic?: Record<string, string> }
+export type PreviousPricing = Pricing & { until: number }
+
+/** Console-managed record. Superset of StoredEndpoint, so the KV copy stays readable by older Workers. */
+export type ManagedRecord = RawStoredEndpoint & {
+  owner: EndpointOwner
+  name: string
+  status: 'active' | 'paused'
+  /** Starts at 1, +1 on each write. */
+  rev: number
+  managedAt: number
+  previousPricing?: PreviousPricing[]
+}
+
+/** What remains of a deleted endpoint. Holds no secrets; `callCount` keeps the paid total accurate. */
+export type Tombstone = {
+  id: string
+  name: string
+  owner: EndpointOwner
+  status: 'deleted'
+  deletedAt: number
+  rev: number
+  callCount?: number
+}
+
+export type PaymentRecord = {
+  at: string
+  method: PaymentMethodId
+  route: string
+  amountAtomic: string
+  /** Token address. */
+  currency: string
+  chainId: number
+  outcome: 'delivered' | 'refund-owed'
+  payer?: string
+  reference?: string
+}
+
+export type ResolvedRecord = {
+  at: string
+  resolution: 'refunded' | 'not_charged' | 'canceled'
+  source: 'refund' | 'unclear'
+  record: RefundOwedRecord | UnknownSettlementRecord
+  /** Refund hash supplied by the seller; not checked. */
+  transaction?: string
 }
 
 export type LegacyStoredEndpoint = {
@@ -200,10 +249,14 @@ export type Bindings = {
   PIMP_DATA_KEY: string
   PIMP_CHALLENGE_RATE_LIMIT_PER_MIN?: string
   PIMP_CHALLENGE_TTL_SECONDS?: string
+  /** The console UI's origin. The console API is off unless this and PIMP_PUBLIC_ORIGIN are set. */
+  PIMP_CONSOLE_ORIGIN?: string
   PIMP_DESTINATION_WALLET?: string
   PIMP_ENDPOINT_ID_LENGTH?: string
   PIMP_MAX_PRICE_USDC?: string
   PIMP_MIN_PRICE_USDC?: string
+  /** This API's own origin, used to build paid URLs for the console. */
+  PIMP_PUBLIC_ORIGIN?: string
   PIMP_REGISTER_INSTRUCTIONS?: string
   PIMP_REGISTER_RATE_LIMIT_PER_MIN?: string
   PIMP_SECRET: string

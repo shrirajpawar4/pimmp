@@ -134,9 +134,12 @@ async function proxyGatewayRequest(request: Request, env: Bindings) {
   }
 
   const upstreamUrl = buildGatewayUpstreamUrl(service.serviceUrl, suffix, url.searchParams)
+  const headers = new Headers(request.headers)
+  // Cookies belong to this origin (the console session lives here), never to a third party.
+  headers.delete('cookie')
   const upstreamInit: RequestInit & { duplex?: 'half' } = {
     method: request.method,
-    headers: new Headers(request.headers),
+    headers,
     body: request.body,
     redirect: 'manual',
   }
@@ -156,7 +159,29 @@ async function proxyGatewayRequest(request: Request, env: Bindings) {
       `status=${upstreamResponse.status} service=${serviceId} upstream=${redactUrl(upstreamUrl)}`,
     )
   }
-  return upstreamResponse
+  return isolateGatewayResponse(upstreamResponse)
+}
+
+/**
+ * Third-party responses are served on this origin: they must not set cookies, install service
+ * workers, wipe site data or run active content with its privileges. Status, body and payment
+ * headers pass through.
+ */
+function isolateGatewayResponse(response: Response) {
+  const headers = new Headers(response.headers)
+  for (const name of ['set-cookie', 'set-cookie2', 'service-worker-allowed', 'clear-site-data']) {
+    headers.delete(name)
+  }
+  headers.set('x-content-type-options', 'nosniff')
+  headers.set('content-security-policy', 'sandbox')
+  // Present on WebSocket upgrades (Workers only); it must survive the copy.
+  const { webSocket } = response as Response & { webSocket?: unknown }
+  return new Response(response.body, {
+    headers,
+    status: response.status,
+    statusText: response.statusText,
+    ...(webSocket ? { webSocket } : {}),
+  } as ResponseInit)
 }
 
 function parseGatewayPath(pathname: string) {
