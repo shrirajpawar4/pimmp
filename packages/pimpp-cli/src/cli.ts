@@ -52,12 +52,7 @@ async function main() {
       headers: {
         'content-type': 'application/json',
       },
-      body: JSON.stringify({
-        baseUrl: options.baseUrl,
-        ...(options.destinationWallet ? { destinationWallet: options.destinationWallet } : {}),
-        routePricesUsdc: options.routePricesUsdc,
-        ...(options.authHeader ? { authHeader: options.authHeader } : {}),
-      }),
+      body: JSON.stringify(buildRegisterBody(options)),
     })
 
     const body = await response.text()
@@ -87,10 +82,32 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   })
 }
 
+export function buildRegisterBody(options: ReturnType<typeof parseRegisterArgs>) {
+  const { accept, authHeader, baseUrl, destinationWallet, routePricesUsdc } = options
+  // Extra offers need the `payments` list; without them the body stays in its original shape.
+  const recipient =
+    accept.length > 0
+      ? {
+          payments: [
+            { method: 'usdcbase', recipient: destinationWallet },
+            ...accept.map((method) => ({ method })),
+          ],
+        }
+      : destinationWallet
+        ? { destinationWallet }
+        : {}
+  return {
+    baseUrl,
+    ...recipient,
+    routePricesUsdc,
+    ...(authHeader ? { authHeader } : {}),
+  }
+}
+
 export function parseRegisterArgs(args: string[]) {
   if (args.length < 2) {
     throw new Error(
-      `Usage: pimpp register <worker-url> <base-url> --destination-wallet address [--template ${getTemplateUsageList()}] [--price usdc] [--route path=price] [--auth-header name=value]`,
+      `Usage: pimpp register <worker-url> <base-url> --destination-wallet address [--template ${getTemplateUsageList()}] [--price usdc] [--route path=price] [--auth-header name=value] [--accept x402|tempo]`,
     )
   }
 
@@ -100,11 +117,13 @@ export function parseRegisterArgs(args: string[]) {
   let destinationWallet: string | undefined
   let template: string | undefined
   let templatePriceUsdc: string | undefined
+  const accept: Array<'x402' | 'tempo'> = []
 
   for (let index = 0; index < rest.length; index += 1) {
     const flag = rest[index]
     const value = rest[index + 1]
     if (
+      flag !== '--accept' &&
       flag !== '--auth-header' &&
       flag !== '--destination-wallet' &&
       flag !== '--price' &&
@@ -117,7 +136,12 @@ export function parseRegisterArgs(args: string[]) {
       throw new Error(`Missing value for ${flag}`)
     }
 
-    if (flag === '--template') {
+    if (flag === '--accept') {
+      if (value !== 'x402' && value !== 'tempo') {
+        throw new Error(`Unknown --accept method: ${value} (expected x402 or tempo)`)
+      }
+      accept.push(value)
+    } else if (flag === '--template') {
       if (!isProxyTemplateId(value)) {
         throw new Error(`Unknown template: ${value}`)
       }
@@ -166,7 +190,12 @@ export function parseRegisterArgs(args: string[]) {
     throw new Error('At least one --route or a --template with --price is required')
   }
 
+  if (accept.length > 0 && !destinationWallet) {
+    throw new Error('--accept requires --destination-wallet')
+  }
+
   return {
+    accept,
     authHeader,
     baseUrl,
     destinationWallet,
@@ -234,7 +263,7 @@ function usage() {
   return [
     'Usage:',
     '  pimpp request <url> [--method METHOD] [--header name=value] [--body text]',
-    `  pimpp register <worker-url> <base-url> --destination-wallet address [--template ${getTemplateUsageList()}] [--price usdc] [--route path=price] [--auth-header name=value]`,
+    `  pimpp register <worker-url> <base-url> --destination-wallet address [--template ${getTemplateUsageList()}] [--price usdc] [--route path=price] [--auth-header name=value] [--accept x402|tempo]`,
     '  pimpp wallet whoami',
   ].join('\n')
 }

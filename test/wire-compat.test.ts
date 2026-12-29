@@ -157,6 +157,78 @@ describe('wire compatibility baseline', () => {
     )
   })
 
+  it('/.well-known/payment exact JSON text, x402 on (mainnet and testnet)', async () => {
+    const usdcbase =
+      '{"intent":"charge","method":"usdcbase","network":"base","chainId":8453,"token":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}'
+    const prefix =
+      '{"intent":"charge","method":"usdcbase","network":"base","token":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","methods":['
+    const cases: Array<[Partial<Bindings>, string]> = [
+      [
+        { CDP_API_KEY_ID: 'id', CDP_API_KEY_SECRET: btoa('k'.repeat(64)) },
+        '{"intent":"charge","method":"evm","network":"base","chainId":8453,"token":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","protocols":["mpp","x402"],"x402":{"version":2,"scheme":"exact","network":"eip155:8453","paymentFlow":"upfront"},"optIn":true}',
+      ],
+      [
+        { X402_NETWORK: 'testnet' },
+        '{"intent":"charge","method":"evm","network":"base-sepolia","chainId":84532,"token":"0x036CbD53842c5426634e7929541eC2318f3dCF7e","protocols":["mpp","x402"],"x402":{"version":2,"scheme":"exact","network":"eip155:84532","paymentFlow":"upfront"},"optIn":true}',
+      ],
+    ]
+    for (const [overrides, offer] of cases) {
+      const response = await app.request(
+        'https://pimpp.test/.well-known/payment',
+        {},
+        createRedisEnv({ ...overrides, X402_ENABLED: 'true' }),
+      )
+      assert.equal(await response.text(), `${prefix}${usdcbase},${offer}]}`)
+    }
+  })
+
+  it('usdcbase + evm 402 keeps usdcbase unchanged and adds PAYMENT-REQUIRED', async () => {
+    const plain = await seeded({}, {})
+    const before = summarize(await unpaid(plain.env, plain.redis), ['usdcbase'])
+    const { env, redis } = await seeded(
+      { X402_ENABLED: 'true', X402_NETWORK: 'testnet' },
+      { evm: true },
+    )
+    const response = await app.request(`https://pimpp.test/p/${currentId}/search?q=1`, {}, env)
+    assert.equal(response.status, 402)
+    const summary = summarize(response, ['usdcbase', 'evm'])
+    assert.deepEqual(summary.challenges[0], before.challenges[0])
+
+    const required = JSON.parse(atob(response.headers.get('payment-required')!))
+    assert.equal(required.x402Version, 2)
+    assert.equal(required.resource.url, `https://pimpp.test/p/${currentId}/search?q=1`)
+    assert.deepEqual(required.accepts, [
+      {
+        amount: '10000',
+        asset: '0x036CbD53842c5426634e7929541eC2318f3dCF7e',
+        extra: {
+          paymentFlow: 'upfront',
+          assetTransferMethod: 'eip3009',
+          name: 'USDC',
+          version: '2',
+        },
+        maxTimeoutSeconds: 300,
+        network: 'eip155:84532',
+        payTo: RECIPIENT,
+        scheme: 'exact',
+      },
+    ])
+    assert.ok(required.extensions.mppx)
+    assert.equal(redis.commands.length > 0, true)
+  })
+
+  it('usdcbase + evm with x402 off or misconfigured is the usdcbase-only 402', async () => {
+    const plain = await seeded({}, {})
+    const a = summarize(await unpaid(plain.env, plain.redis), ['usdcbase'])
+    for (const overrides of [{}, { X402_ENABLED: 'true' }, { X402_ENABLED: 'true', X402_NETWORK: 'nope' }]) {
+      console.log = () => {}
+      const optedIn = await seeded(overrides, { evm: true })
+      const response = await unpaid(optedIn.env, optedIn.redis)
+      assert.equal(response.headers.get('payment-required'), null)
+      assert.deepEqual(summarize(response, ['usdcbase']), a)
+    }
+  })
+
   it('status keeps the legacy payment object with the same keys in the same order', async () => {
     const { env, redis, id } = await seeded({}, { tempo: true })
     installFetch(redis)
@@ -179,7 +251,10 @@ describe('wire compatibility baseline', () => {
 
 let currentId = ''
 
-async function seeded(envOverrides: Partial<Bindings>, options: { tempo?: boolean } = {}) {
+async function seeded(
+  envOverrides: Partial<Bindings>,
+  options: { evm?: boolean; tempo?: boolean } = {},
+) {
   const redis = new FakeRedis()
   const stored = new Map<string, string>()
   const env = {
@@ -199,11 +274,15 @@ async function seeded(envOverrides: Partial<Bindings>, options: { tempo?: boolea
     'https://pimpp.test/register',
     parseRegisterEndpointInput({
       baseUrl: 'https://api.example.com/v1',
-      payment: {
-        method: 'usdcbase',
-        recipient: RECIPIENT,
-        ...(options.tempo ? { tempo: { recipient: TEMPO_RECIPIENT } } : {}),
-      },
+      ...(options.evm
+        ? { payments: [{ method: 'usdcbase', recipient: RECIPIENT }, { method: 'x402' }] }
+        : {
+            payment: {
+              method: 'usdcbase',
+              recipient: RECIPIENT,
+              ...(options.tempo ? { tempo: { recipient: TEMPO_RECIPIENT } } : {}),
+            },
+          }),
       routePricesUsdc: { '/search': '0.01' },
     }),
   )

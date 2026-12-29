@@ -90,6 +90,9 @@ export function amountDecimal(amountAtomic: string): string {
   return formatUnits(BigInt(amountAtomic), USDC_DECIMALS)
 }
 
+/** Emitted by the token for every EIP-3009 transfer (`transferWithAuthorization` and friends). */
+const AUTHORIZATION_USED_TOPIC = keccak256(stringToHex('AuthorizationUsed(address,bytes32)'))
+
 export function receiptMatchesTransfer(parameters: {
   expectedAmount: string
   expectedRecipient: string
@@ -100,6 +103,17 @@ export function receiptMatchesTransfer(parameters: {
   }[]
 }): { matches: boolean; observedAmount?: string; recipient?: string } {
   const { expectedAmount, expectedRecipient, logs } = parameters
+  // EIP-3009 settlements (x402 among them) are redeemed through their own authorization flow and
+  // must never count a second time as a `usdcbase` transfer. Checked over all logs before any
+  // Transfer is matched.
+  const usesAuthorization = logs.some(
+    (log) =>
+      log.address &&
+      isAddressEqual(getAddress(log.address), USDC_BASE_ADDRESS) &&
+      log.topics[0]?.toLowerCase() === AUTHORIZATION_USED_TOPIC,
+  )
+  if (usesAuthorization) return { matches: false }
+
   for (const log of logs) {
     if (!log.address || !isAddressEqual(getAddress(log.address), USDC_BASE_ADDRESS)) continue
     const decoded = decodeEventLog({

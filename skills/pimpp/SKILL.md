@@ -80,7 +80,9 @@ console.log(await response.text())
 
 ## Paid `/p/<id>` endpoints (registered via PIMPP)
 
-For endpoints registered on PIMPP itself (not the `/g/` passthrough), PIMPP charges per request. Delivery is separate from settlement:
+For endpoints registered on PIMPP itself (not the `/g/` passthrough), PIMPP charges per request. Delivery is separate from settlement. For `usdcbase` payments:
 
 - Upstream 5xx, 429, network errors and timeouts release the payment: the response has `x-pimpp-payment-status: released` and no `Payment-Receipt`. Resend the same credential before the challenge expires to retry without paying again.
 - Any other upstream status (including 4xx) consumes the payment and returns a `Payment-Receipt` with `x-pimpp-payment-status: consumed`.
+
+Payments made with the opt-in `x402` (`evm`) or `tempo` offers settle before the upstream call and are never released: on 5xx, 429 or a network error the response says `x-pimpp-payment-status: refund-owed`. For x402, a 409 `payment already used` or a 503 with `x-pimpp-payment-status: settlement-unknown` means do not pay again.

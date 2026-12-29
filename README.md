@@ -5,7 +5,7 @@
 PIMPP puts a paid proxy in front of an existing HTTP API.
 Clients get a standard `402 Payment Required` flow, pay with a configured MPP payment method, and PIMPP forwards the request to your upstream.
 
-The repo currently includes `usdcbase` for USDC on Base.
+The repo currently includes `usdcbase` for USDC on Base, plus two opt-in per-call offers: Tempo OUSD and [x402](#x402-offer-opt-in) USDC.
 
 Your API stays the same.
 
@@ -60,6 +60,7 @@ See [SECURITY.md](SECURITY.md) for the security model.
 - `@pimpp/usdc-base` payment method for USDC on Base
 - Optional Tempo OUSD charge offer (mppx `tempo`) for MPP wallets such as Visa CLI
 - `pimpp` CLI for registration and `402 -> pay -> retry`
+- Optional x402 v2 `exact` offer in USDC on Base (also offered as an MPP `evm` challenge), settled through a facilitator
 - Redis-backed replay protection using atomic transaction-id claims, with release/consume delivery semantics
 - `/g/*` gateway: a passthrough discovery proxy to services listed in the `mpp.dev` registry (it does not charge; the upstream service issues its own `402`)
 - agent demo showing how to call a paid endpoint from a tool
@@ -69,7 +70,9 @@ See [SECURITY.md](SECURITY.md) for the security model.
 - `usdcbase` (primary): USDC transfer on Base, verified by transaction receipt. The wire id was `usdc-base` before the mppx 0.22 upgrade (mppx method ids must be `[a-z]+`); `payment.method: "usdc-base"` is still accepted on registration as a deprecated alias, and stored records with the old id are read as `usdcbase`. Clients must use the new id (`@pimpp/usdc-base` package name unchanged).
 - `tempo` (optional extra offer): the standard [mppx](https://github.com/wevm/mppx) Tempo `charge` in OUSD, for MPP wallets that pay Tempo challenges, including Visa CLI. The payer sends a signed transaction (pull credential) and the gateway broadcasts and confirms it before forwarding the request.
 
-`usdcbase` and `tempo` support one-shot charges only. The former `tempo-usd` method (a custom adapter) was removed on 2026-12-12; registering `payment.method: "tempo-usd"` still returns 400. Tempo is not a replacement method id: it is an additional offer on a `usdcbase` endpoint.
+- `evm`, registered as `x402` (optional extra offer): x402 v2 `exact` in USDC on Base, see [below](#x402-offer-opt-in). The payer signs an EIP-3009 authorization and a facilitator submits it.
+
+All three support one-shot charges only. The former `tempo-usd` method (a custom adapter) was removed on 2026-12-12; registering `payment.method: "tempo-usd"` still returns 400. Neither Tempo nor x402 is a replacement method id: each is an additional offer on a `usdcbase` endpoint.
 
 ### Tempo charge offer (opt-in)
 
@@ -91,9 +94,9 @@ Off by default. Both switches must be on for an endpoint to advertise Tempo:
 
 `payments` is a list of 1 to 8 entries with no repeated method; the order of the list is the order of the offers in the 402. For now the list must include a `usdcbase` entry (the endpoint owner is derived from it). The single `payment` object (with `payment.tempo`) still works and is equivalent to `payments: [usdcbase, tempo]`; send either `payment` or `payments`, not both. `GET /p/:id/status` keeps its `payment` object and adds a `payments` array with an `enabled` flag per entry.
 
-Existing endpoints can opt in without re-registering (there is no owner-authenticated update API yet) with `scripts/enable-tempo.ts <endpointId> [recipient]` (dry run; `--apply` writes the KV record; `--disable` removes the offer).
+Existing endpoints can opt in without re-registering (without the console API) with `scripts/enable-tempo.ts <endpointId> [recipient]` (dry run; `--apply` writes the KV record; `--disable` removes the offer). The enable scripts refuse endpoints that are managed in the console: change those there.
 
-The 402 then carries two `WWW-Authenticate: Payment` challenges, `usdcbase` first and `tempo` second. The Tempo challenge is `intent="charge"` in OUSD (`0x20c0000000000000000000006a37DA5C996874BE`, 6 decimals, same address on Tempo mainnet chain 4217 and Moderato testnet chain 42431), priced from the route's USDC price one to one. Replay protection for Tempo uses an atomic Upstash-backed mppx store under the `pimpp:tempo:` key prefix; it is independent of the `spent:<txid>` markers used by `usdcbase`. `/.well-known/payment` lists the `tempo` method when enabled.
+The 402 then carries one `WWW-Authenticate: Payment` challenge per enabled entry, in list order (with the list above, `usdcbase` first and `tempo` second). The Tempo challenge is `intent="charge"` in OUSD (`0x20c0000000000000000000006a37DA5C996874BE`, 6 decimals, same address on Tempo mainnet chain 4217 and Moderato testnet chain 42431), priced from the route's USDC price one to one. Replay protection for Tempo uses an atomic Upstash-backed mppx store under the `pimpp:tempo:` key prefix; it is independent of the `spent:<txid>` markers used by `usdcbase`. `/.well-known/payment` lists the `tempo` method when enabled.
 
 #### Tempo delivery semantics: refund-owed
 
@@ -112,13 +115,76 @@ For a network error or timeout the response is the usual `502 {"error":"upstream
 
 The Tempo offer is **pull mode only** (`supportedModes: ["pull"]`): the payer signs a transaction and the gateway broadcasts it after checking the stored challenge, so funds never move for a credential the gateway would reject. Hash (push) credentials are refused. Resending a Tempo credential that already settled never delivers or refunds twice: mppx recovers the receipt, and the gateway answers `409 {"error":"payment already used","payment":"consumed"}` with `x-pimpp-payment-status: consumed` and the original receipt. Challenge `expires` equals `PIMP_CHALLENGE_TTL_SECONDS`.
 
-Read them with `redis-cli LRANGE pimpp:refunds:<endpointId> 0 -1` (or the Upstash console / REST `LRANGE`). There is no owner-authenticated read API yet, so they are not exposed over HTTP.
+Read them with `redis-cli LRANGE pimpp:refunds:<endpointId> 0 -1` (or the Upstash console / REST `LRANGE`). The owner can also read and resolve them through the [console API](#console-api) once the endpoint is in their console. Newer records also carry `chainId` and `method`.
 
 Test the Tempo flow against Moderato testnet with `E2E_TEMPO_PRIVATE_KEY=0x... npx tsx scripts/e2e-tempo.ts <endpoint url> testnet`, and `usdcbase` (real Base USDC) with `scripts/e2e-usdc-base.ts` or `pimpp request`.
 
+### x402 offer (opt-in)
+
+Off by default. Both switches must be on for an endpoint to advertise x402:
+
+1. Deployment: `X402_ENABLED=true`, with a usable facilitator (below).
+2. Endpoint: an `x402` entry in `payments`. `evm` is the same method; it is stored and shown as `evm`, and listing both is rejected. The recipient is optional and defaults to the first recipient in the list.
+
+```json
+{
+  "baseUrl": "https://api.example.com/v1",
+  "payments": [
+    { "method": "usdcbase", "recipient": "0x742d35Cc6634C0532925a3b844Bc9e7595f8fE00" },
+    { "method": "x402" }
+  ],
+  "routePricesUsdc": { "/search": "0.01" }
+}
+```
+
+With the CLI, add `--accept x402` to `register`. Existing endpoints opt in with `scripts/enable-x402.ts <endpointId> [recipient]` (dry run; `--apply` writes the KV record; `--disable` removes the offer).
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `X402_ENABLED` | off | Only `true` enables the offer |
+| `X402_NETWORK` | `mainnet` | `mainnet` = Base (8453); `testnet` = Base Sepolia (84532) |
+| `X402_FACILITATOR_URL` | per network | https only. Mainnet: `https://api.cdp.coinbase.com/platform/v2/x402`. Testnet: `https://x402.org/facilitator` |
+| `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET` | none | Worker secrets, required when the facilitator host is `api.cdp.coinbase.com` and sent only there. The secret is the base64 64-byte Ed25519 form (PEM/EC keys are not supported) |
+
+An invalid x402 configuration disables only this offer and logs `CONFIG`; `usdcbase` keeps working.
+
+**Testnet warning:** `X402_NETWORK=testnet` changes only the x402 offer. The `usdcbase` offer in the same 402 is still real USDC on Base mainnet.
+
+#### Two wire forms
+
+One offer is advertised twice, and either credential is accepted:
+
+- x402 v2: the `PAYMENT-REQUIRED` header, answered with `PAYMENT-SIGNATURE`. The response carries `PAYMENT-RESPONSE`.
+- MPP: an `evm` `charge` challenge in `WWW-Authenticate`, answered with `Authorization: Payment ...`.
+
+Both carry `Payment-Receipt`. Payments are EIP-3009 authorizations signed by an externally owned account; smart-contract wallet signatures, Permit2 and x402 v1 (`X-PAYMENT`) are not supported. The requirements advertise `extra.paymentFlow: "upfront"`, so an x402 client that does not know that flow will skip the offer.
+
+#### Delivery semantics
+
+The gateway settles **before** it calls the upstream (there is no `/verify` step). A settled payment cannot be released:
+
+| Outcome | Status | `x-pimpp-payment-status` | Funds |
+| --- | --- | --- | --- |
+| Settled, upstream answers anything except 5xx/429 | upstream status | `consumed` | moved |
+| Settled, upstream 5xx, 429, network error or timeout | upstream status or 502 | `refund-owed` | moved, seller owes a refund (same `pimpp:refunds:<endpointId>` list as Tempo) |
+| Facilitator rejects the payment (for example insufficient funds) | 402 | none | not moved; the authorization may be reused |
+| Authorization already used | 409 `{"error":"payment already used","payment":"consumed"}` | `consumed` | at most once |
+| Redis down, or the facilitator refuses the request | 503 with `retry-after: 5` | none | not moved |
+| Facilitator cannot confirm the result | 503 `{"error":"payment settlement unconfirmed","payment":"unknown",...}`, no `retry-after` | `settlement-unknown` | **unknown; do not pay again** |
+
+The 409 and 503 responses carry no payment challenge. Unconfirmed settlements are logged as `SETTLE` and written to the Redis list `pimpp:settlements-unknown:<endpointId>` (newest first, capped at 1000, no TTL):
+
+```json
+{"at":"2026-12-29T10:00:00.000Z","amountAtomic":"10000","currency":"0x8335...2913","nonce":"0x...","payer":"0x...","recipient":"0x...","route":"/search","validBefore":"1798540000","transaction":"0x... (only if known)"}
+```
+
+To resolve one, check `authorizationState(payer, nonce)` on the USDC contract (or the transaction). If it was used, the payer was charged and not served: refund them. If it is unused after `validBefore`, nothing moved.
+
+End-to-end test (needs a funded Base Sepolia key): `E2E_X402_PRIVATE_KEY=0x... npx tsx scripts/e2e-x402.ts <endpoint url> testnet x402` (or `native` for the MPP form). It pays once, then requires that resending the same request returns 409.
+
 Transition: credentials answering challenges issued before the `usdc-base` to `usdcbase` rename are still accepted through `src/legacy-usdc-base.ts` (stored-challenge verification); remove it after 2027-01-31.
 
-Supported today: `usdcbase` on Base mainnet (chain id 8453), one-shot charges. Planned or not supported: MPP sessions, streaming, vouchers, endpoint update/delete and owner authentication.
+Supported today: `usdcbase` on Base mainnet (chain id 8453), with opt-in `tempo` and `x402` offers, all one-shot charges. Planned or not supported: MPP sessions, streaming and vouchers. Updating, pausing and deleting endpoints with wallet sign-in is in the [console API](#console-api), which is off by default.
 
 ## Register an endpoint
 
@@ -238,6 +304,7 @@ Worker routes:
 - `ALL /g/:serviceId/*`
 - `GET /p/:id/status`
 - `ALL /p/:id/*`
+- `/console/api/*` (only when the [console](#console-api) is configured; 404 otherwise)
 
 `GET /` returns a small service description:
 
@@ -270,6 +337,74 @@ Worker routes:
   ]
 }
 ```
+
+### Endpoint states
+
+| Status | `/p/:id/*` | `GET /p/:id/status` |
+| --- | --- | --- |
+| Active | as described above | unchanged |
+| Paused | 503 `{"error":"endpoint paused"}`, no payment challenge | adds `"status":"paused"` |
+| Deleted | 410 `{"error":"endpoint deleted"}`, no payment challenge | 410 |
+| Redis unreachable | 503 `{"error":"payment service temporarily unavailable"}` with `retry-after: 5` | answered from KV with `callCountPartial` |
+
+A `usdcbase` buyer pays on chain before retrying, so after a price change, pause or delete a `usdcbase` credential quoted before the change is still honoured until that quote expires (`PIMP_CHALLENGE_TTL_SECONDS`, plus up to a minute). Tempo and x402 credentials that have not settled are refused without settling.
+
+## Console API
+
+A browser API for sellers: wallet sign-in, endpoint create, edit, pause and delete, payment history, earnings, refunds owed and unclear payments. The UI is a separate site (the landing repo); this Worker serves no pages. The contract is Appendix A of [docs/plans/seller-console.md](docs/plans/seller-console.md).
+
+It is **off** unless both variables are set to exact origins (`https`, or `http` on `localhost` / `127.0.0.1`):
+
+| Variable | Production value | Role |
+| --- | --- | --- |
+| `PIMP_CONSOLE_ORIGIN` | `https://pimpp.dev` | The **UI's** origin: the only origin CORS allows, the only accepted `Origin` header, and the sign-in (EIP-4361) domain and URI |
+| `PIMP_PUBLIC_ORIGIN` | `https://api.pimpp.dev` | **This API's** origin: builds paid URLs and recognises them when an endpoint is added |
+
+The two must be on the same site (same registrable domain and scheme), or the browser will not send the session cookie; this is not checked in code. If only one is set, or one is invalid, the console stays off and `CONFIG` is logged. Set them with `wrangler secret put`: they are not secret, but secrets survive `wrangler deploy` and dashboard variables do not.
+
+Who can manage an endpoint: the wallet it pays. **Naming a wallet as `destinationWallet` (or the `usdcbase` recipient) lets that wallet manage the endpoint**, including changing routes and prices that use the stored API key. Endpoints made with the CLI or `/register` are not listed automatically; the seller adds them by id or paid URL while signed in with that wallet. Payments for endpoints made in the console go to the signed-in wallet.
+
+Sign-in works for ordinary wallets, and for smart-contract wallets already deployed on Base (checked through `BASE_RPC_URL`). Refunds are manual: the seller sends the funds from their own wallet and then marks the record resolved.
+
+### Redis keys
+
+Keep eviction off on the Upstash database: it holds endpoint state. For console-managed endpoints Redis is authoritative and KV holds a copy.
+
+| Key | Content |
+| --- | --- |
+| `pimpp:endpoint:<id>` | managed record, or a tombstone without secrets |
+| `pimpp:endpoint-drain:<id>` | last record of a deleted endpoint, briefly, for payments in flight |
+| `pimpp:owner:<address>:endpoints` | endpoint ids of a wallet (at most 100) |
+| `pimpp:console:nonce:*`, `:session:*`, `:epoch:*` | sign-in state; sessions are stored hashed and last 12 hours |
+| `pimpp:payments:<id>` | last 500 payments (written even with the console off) |
+| `pimpp:earnings:<id>` | delivered totals per chain and token (written even with the console off) |
+| `calls_refund_owed:<id>` | settled but undelivered calls |
+| `pimpp:resolved:<id>` | resolved refunds and unclear payments, last 1000 |
+
+Payment records and earnings are bookkeeping, not a ledger: a Worker that dies mid-request can miss one.
+
+### Local development
+
+Run the Worker and the UI, both on `localhost` (mixing it with `127.0.0.1` breaks the cookie), with a development Redis:
+
+```bash
+PIMP_CONSOLE_ORIGIN=http://localhost:5173   # the UI dev server
+PIMP_PUBLIC_ORIGIN=http://localhost:8787    # npm run dev
+```
+
+With `curl`, send `Origin: http://localhost:5173` on every call. The cookie behaviour was checked in Chrome; Firefox and Safari are untested, and Safari may refuse a `Secure` cookie over `http`.
+
+### Release order
+
+1. Landing: deploy its site-wide security headers.
+2. This Worker: deploy with both variables unset. Check `/p`, `/g`, `/register` and `/.well-known/payment`.
+3. Landing: deploy the console page, unlinked.
+4. This Worker: set both variables with `wrangler secret put`, then sign in and check.
+5. Landing: turn on the links.
+
+To switch the console off, turn the links off, then remove either variable; paid URLs keep working. Later releases deploy the backend first for additions.
+
+**Rollback warning:** an older Worker reads only KV. Managed endpoints keep their last copied settings and deleted ones stay deleted, but **paused endpoints become live**. Before rolling back, list paused endpoints and delete them or warn their sellers.
 
 ## Agent use
 
@@ -339,12 +474,19 @@ PIMP_MAX_PRICE_USDC=100
 PIMP_SERVICE_NAME=pimpp
 PIMP_SERVICE_DESCRIPTION=Transparent MPP payment proxy for HTTP APIs with pluggable payment methods.
 PIMP_REGISTER_INSTRUCTIONS=Call one of the proxied URLs. Unpaid requests receive a 402 MPP challenge.
+PIMP_CONSOLE_ORIGIN=                  # console UI origin; the console API is off unless this and the next are set
+PIMP_PUBLIC_ORIGIN=                   # this API's origin, used to build paid URLs
 USDC_CONFIRMATION_POLL_INTERVAL_MS=1000
 USDC_CONFIRMATION_POLL_ATTEMPTS=10
 USDC_CONFIRMATION_BLOCKS=1
 TEMPO_ENABLED=false                   # "true" advertises the Tempo charge on endpoints with a tempo entry
 TEMPO_NETWORK=mainnet                 # mainnet (chain 4217) | testnet (chain 42431)
 TEMPO_RPC_URL=                        # optional; defaults to the mppx Tempo RPCs
+X402_ENABLED=false                    # "true" advertises the x402 offer on endpoints with an x402 entry
+X402_NETWORK=mainnet                  # mainnet (Base) | testnet (Base Sepolia)
+X402_FACILITATOR_URL=                 # optional https URL; defaults per network
+CDP_API_KEY_ID=                       # secret; required for the Coinbase facilitator
+CDP_API_KEY_SECRET=                   # secret; base64 Ed25519 key
 ```
 
 TTL and polling values must be positive integers. Challenge state, replay prevention, paid-call counters and rate limits use Upstash Redis; replay prevention depends on the atomic `SET ... NX` claim for `spent:<txid>` (txids are lowercased first).
@@ -412,6 +554,9 @@ src/
   replay.ts         replay protection
   payments/
     usdc-base.ts    pimpp adapter for USDC on Base
+    tempo.ts        pimpp adapter for the Tempo charge
+    evm.ts          pimpp adapter for x402 on Base
+    x402-facilitator.ts  facilitator client and settlement classification
 packages/
   pimpp-cli/        CLI for register, request, wallet whoami
   usdc-base/        USDC-on-Base payment method for mppx
@@ -422,7 +567,7 @@ examples/
 ## Current scope
 
 - one-shot charge flow
-- USDC-on-Base support
+- USDC-on-Base support (`usdcbase`, and opt-in x402)
 - no sessions yet
 - no streaming yet
 - exact-path route pricing for registered paths

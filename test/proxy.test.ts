@@ -4,7 +4,7 @@ import { getAddress } from 'viem'
 
 import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 
-import { buildUpstreamUrl, createChallengeState } from '../src/proxy.js'
+import { buildUpstreamUrl, createChallengeState, sanitizeUpstreamResponse } from '../src/proxy.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { parseRegisterEndpointInput, registerEndpoint } from '../src/registry.js'
 
@@ -196,5 +196,20 @@ describe('createChallengeState', () => {
         },
       },
     )
+  })
+})
+
+describe('response isolation headers', () => {
+  it('removes headers that could set state on the gateway origin', () => {
+    const response = sanitizeUpstreamResponse(
+      new Response('ok', {
+        headers: { 'clear-site-data': '"*"', 'service-worker-allowed': '/', 'set-cookie': 'a=1' },
+      }),
+    )
+    for (const name of ['clear-site-data', 'service-worker-allowed', 'set-cookie']) {
+      assert.equal(response.headers.get(name), null, name)
+    }
+    assert.equal(response.headers.get('content-security-policy'), 'sandbox')
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
   })
 })

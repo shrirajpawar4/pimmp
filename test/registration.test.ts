@@ -195,6 +195,42 @@ describe('GET /.well-known/payment', () => {
   })
 })
 
+describe('x402 registration', () => {
+  const body = (payments: unknown[]) =>
+    JSON.stringify({
+      baseUrl: 'https://api.example.com/v1',
+      payments,
+      routePricesUsdc: { '/search': '0.01' },
+    })
+
+  for (const method of ['x402', 'evm']) {
+    it(`stores ${method} as evm with the default recipient`, async () => {
+      const env = createEnv()
+      const response = await register(body([{ method: 'usdcbase', recipient: WALLET }, { method }]), env)
+      assert.equal(response.status, 200)
+      const { id } = (await response.json()) as { id: string }
+      const stored = JSON.parse((await env.ENDPOINTS.get(id))!)
+      assert.deepEqual(stored.payments[1], { method: 'evm', recipient: getAddress(WALLET) })
+      assert.deepEqual(Object.keys(stored.payment).includes('evm'), false)
+    })
+  }
+
+  it('rejects evm together with x402, and an invalid recipient', async () => {
+    const usdc = { method: 'usdcbase', recipient: WALLET }
+    const duplicate = await register(body([usdc, { method: 'evm' }, { method: 'x402' }]))
+    assert.equal(duplicate.status, 400)
+    assert.deepEqual(await duplicate.json(), { error: 'payments must not repeat a method' })
+    const invalid = await register(body([usdc, { method: 'x402', recipient: '0xnope' }]))
+    assert.equal(invalid.status, 400)
+    assert.deepEqual(await invalid.json(), { error: 'x402.recipient must be a valid EVM address' })
+  })
+
+  it('still requires a usdcbase entry', async () => {
+    const response = await register(body([{ method: 'x402', recipient: WALLET }]))
+    assert.equal(response.status, 400)
+  })
+})
+
 describe('usdcbase reference mode', () => {
   const payment = createDefaultUsdcBasePayment(WALLET)
   const endpoint = {

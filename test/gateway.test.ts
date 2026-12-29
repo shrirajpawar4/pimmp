@@ -249,6 +249,28 @@ describe('handleGateway', () => {
     assert.equal(await response.text(), 'upstream-ok')
   })
 
+  it('keeps forwarding payment headers to the upstream service', async () => {
+    let forwarded: string | null = null
+    globalThis.fetch = async (input, init) => {
+      const request = input instanceof Request ? input : new Request(String(input), init)
+      forwarded = request.headers.get('payment-signature')
+      return new Response('ok')
+    }
+
+    await handleGateway(
+      new Request('https://pimpp.dev/g/openai/models', {
+        headers: { 'payment-signature': 'sig-123' },
+      }),
+      createEnv({
+        GATEWAY_CACHE: createKvNamespace({
+          'gateway:services:v1': JSON.stringify(SAMPLE_SERVICES),
+        }),
+      }),
+    )
+
+    assert.equal(forwarded, 'sig-123')
+  })
+
   it('passes upstream 402 responses through unchanged', async () => {
     globalThis.fetch = async () =>
       new Response('payment required', {
@@ -312,6 +334,7 @@ describe('index routing', () => {
     })
 
     const gatewayResponse = await app.request('https://pimpp.dev/gateway/services', {}, env)
+    installFetch(new FakeRedis())
     const proxyResponse = await app.request('https://pimpp.dev/p/missing/chat', {}, env)
 
     assert.equal(gatewayResponse.status, 200)
@@ -565,3 +588,64 @@ function jsonResponse(payload: unknown, status = 200) {
     },
   })
 }
+
+describe('gateway isolation', () => {
+  function env() {
+    return createEnv({
+      GATEWAY_CACHE: createKvNamespace({ 'gateway:services:v1': JSON.stringify(SAMPLE_SERVICES) }),
+    })
+  }
+
+  it('does not forward cookies but keeps authorization and payment headers', async () => {
+    let seen: Headers | undefined
+    globalThis.fetch = (async (input: Request) => {
+      seen = input.headers
+      return new Response('ok')
+    }) as typeof fetch
+
+    await handleGateway(
+      new Request('https://pimpp.dev/g/openai/chat', {
+        headers: {
+          authorization: 'Payment abc',
+          cookie: '__Host-pimpp_session=secret',
+          'payment-signature': 'sig',
+          'x-payment': 'legacy',
+        },
+      }),
+      env(),
+    )
+
+    assert.equal(seen!.get('cookie'), null)
+    assert.equal(seen!.get('authorization'), 'Payment abc')
+    assert.equal(seen!.get('payment-signature'), 'sig')
+    assert.equal(seen!.get('x-payment'), 'legacy')
+  })
+
+  it('removes state-setting response headers, sandboxes, and keeps the 402 intact', async () => {
+    globalThis.fetch = async () =>
+      new Response('pay', {
+        status: 402,
+        headers: {
+          'clear-site-data': '"cookies"',
+          'content-security-policy': "default-src *",
+          'payment-required': 'abc',
+          'service-worker-allowed': '/',
+          'set-cookie': 'a=1',
+          'set-cookie2': 'b=2',
+          'www-authenticate': 'Payment id="1"',
+        },
+      })
+
+    const response = await handleGateway(new Request('https://pimpp.dev/g/openai/chat'), env())
+
+    assert.equal(response.status, 402)
+    assert.equal(await response.text(), 'pay')
+    for (const name of ['set-cookie', 'set-cookie2', 'service-worker-allowed', 'clear-site-data']) {
+      assert.equal(response.headers.get(name), null, name)
+    }
+    assert.equal(response.headers.get('content-security-policy'), 'sandbox')
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff')
+    assert.equal(response.headers.get('www-authenticate'), 'Payment id="1"')
+    assert.equal(response.headers.get('payment-required'), 'abc')
+  })
+})

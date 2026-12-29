@@ -1,17 +1,23 @@
 import { Hono } from 'hono'
 
 import { parseOptionalString } from './config.js'
+import { consoleApp } from './console/index.js'
 import { handleGateway } from './gateway.js'
 import {
   MAX_REGISTER_BODY_BYTES,
   RegistrationInternalError,
-  getEndpoint,
   parseRegisterEndpointInput,
   registerEndpoint,
 } from './registry.js'
 import { describeQuery, logDivider, logError, logStage, logSuccess, logWarn } from './log.js'
 import { getPaymentAdapter, getPaymentEntry, listPaymentAdapters, usdcBaseAdapter } from './payments/index.js'
-import { handleProxyRequest } from './proxy.js'
+import { handleEndpointRequest } from './lifecycle.js'
+import {
+  EndpointStoreError,
+  type ResolvedEndpoint,
+  resolveEndpoint,
+  resolveKvEndpoint,
+} from './managed.js'
 import { checkRateLimit, getCallCounts, getRegisterRateLimit } from './replay.js'
 import { getProxyTemplates } from './templates/index.js'
 import type { Bindings } from './types.js'
@@ -64,6 +70,8 @@ app.use('*', async (c, next) => {
   await next()
 })
 
+app.route('/console/api', consoleApp)
+
 app.post('/register', async (c) => {
   const ip = c.req.header('cf-connecting-ip') ?? 'unknown'
   try {
@@ -112,8 +120,17 @@ app.post('/register', async (c) => {
 })
 
 app.get('/p/:id/status', async (c) => {
-  const endpoint = await getEndpoint(c.env, c.req.param('id'))
-  if (!endpoint) return c.json({ error: 'not found' }, 404)
+  let resolved: ResolvedEndpoint | null
+  try {
+    resolved = await resolveEndpoint(c.env, c.req.param('id'))
+  } catch (error) {
+    if (!(error instanceof EndpointStoreError)) throw error
+    logWarn('STATUS', `endpoint store unavailable error=${error.message}`)
+    resolved = await resolveKvEndpoint(c.env, c.req.param('id'))
+  }
+  if (!resolved) return c.json({ error: 'not found' }, 404)
+  if (resolved.status === 'deleted') return c.json({ error: 'endpoint deleted' }, 410)
+  const { endpoint } = resolved
 
   let callCount = endpoint.callCount
   let releasedCount = 0
@@ -134,6 +151,7 @@ app.get('/p/:id/status', async (c) => {
     createdAt: endpoint.createdAt,
     originHost: new URL(endpoint.originUrl).host,
     owner: endpoint.owner,
+    ...(resolved.status === 'paused' ? { status: 'paused' } : {}),
     ...(usdc
       ? {
           payment: {
@@ -157,13 +175,22 @@ app.get('/p/:id/status', async (c) => {
 })
 
 app.all('/p/:id/*', async (c) => {
-  const endpoint = await getEndpoint(c.env, c.req.param('id'))
-  if (!endpoint) return c.json({ error: 'not found' }, 404)
-  const suffix = c.req.path.replace(`/p/${endpoint.id}`, '')
+  const id = c.req.param('id')
+  let resolved: ResolvedEndpoint | null
+  try {
+    resolved = await resolveEndpoint(c.env, id)
+  } catch (error) {
+    if (!(error instanceof EndpointStoreError)) throw error
+    // Never fall back to KV here: the endpoint could be paused or deleted.
+    logError('PROXY', `endpoint store unavailable id=${id} error=${error.message}`)
+    return c.json({ error: 'payment service temporarily unavailable' }, 503, { 'retry-after': '5' })
+  }
+  if (!resolved) return c.json({ error: 'not found' }, 404)
+  const suffix = c.req.path.replace(`/p/${id}`, '')
   logDivider('incoming request')
   logStage(
     'REQUEST',
-    `id=${endpoint.id} method=${c.req.method} path=${suffix || '/'} query=${describeQuery(new URL(c.req.url).search)}`,
+    `id=${id} method=${c.req.method} path=${suffix || '/'} query=${describeQuery(new URL(c.req.url).search)}`,
   )
   let waitUntil: ((promise: Promise<unknown>) => void) | undefined
   try {
@@ -172,7 +199,7 @@ app.all('/p/:id/*', async (c) => {
   } catch {
     // No execution context (tests, Node): bookkeeping runs inline.
   }
-  return handleProxyRequest(c.req.raw, c.env, endpoint, suffix, waitUntil)
+  return handleEndpointRequest(c.req.raw, c.env, resolved, suffix, waitUntil)
 })
 
 export default app

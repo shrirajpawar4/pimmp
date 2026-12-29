@@ -27,6 +27,8 @@ npx tsx packages/pimpp-cli/src/cli.ts register \
   --auth-header authorization="Bearer $GITHUB_TOKEN"
 ```
 
+Offer extra per-call methods next to USDC on Base with `--accept x402` and/or `--accept tempo` (repeatable; requires `--destination-wallet`, which is used as the recipient). The deployment must have the method enabled (`X402_ENABLED`, `TEMPO_ENABLED`). `pimpp request` still pays with `usdcbase`.
+
 The same built-in templates are available from the worker at `GET /templates`.
 
 Pay a proxied endpoint:
