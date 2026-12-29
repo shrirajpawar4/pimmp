@@ -34,26 +34,28 @@ export async function handleEndpointRequest(
     handleProxyRequest(request, env, target, suffix, waitUntil, deps, { onChallenge })
 
   // Only a selector: mppx and validateAndConsumePayment still check the credential.
-  const quoted = readQuotedAmount(request)
+  const quoted = readQuote(request)
   const match = quoted === null ? null : findQuotedPricing(endpoint, view.previousPricing, suffix, quoted)
 
   if (resolved.status === 'active') {
-    const restricted = match && !match.current ? restrict(endpoint, match.pricing) : null
+    const restricted = match && !match.current ? restrict(endpoint, match) : null
     if (!restricted) return forward(endpoint)
-    // An old quote must never produce another quote at the old price.
+    // An old quote must never produce another quote at the old price or recipient.
     return forward(restricted, () =>
       handleProxyRequest(withoutPayment(request), env, endpoint, suffix, waitUntil, deps),
     )
   }
 
   const status = resolved.status
-  const restricted = match ? restrict(endpoint, match.pricing) : null
+  const restricted = match ? restrict(endpoint, match) : null
   if (!restricted) return lifecycleResponse(status)
   return forward(restricted, () => lifecycleResponse(status))
 }
 
-/** The amount in a `usdcbase` credential, or null. */
-function readQuotedAmount(request: Request) {
+type Quote = { amount: string; recipient?: string }
+
+/** The amount and recipient in a `usdcbase` credential, or null. */
+function readQuote(request: Request): Quote | null {
   const header = request.headers.get('authorization')
   if (!header) return null
   try {
@@ -61,30 +63,40 @@ function readQuotedAmount(request: Request) {
     if (!payment) return null
     const { method, request: quote } = Credential.deserialize(payment).challenge
     if (method !== 'usdcbase' && method !== LEGACY_USDC_BASE_METHOD) return null
-    const amount = (quote as { amount?: unknown }).amount
-    return typeof amount === 'string' ? amount : null
+    const { amount, recipient } = quote as { amount?: unknown; recipient?: unknown }
+    if (typeof amount !== 'string') return null
+    return { amount, ...(typeof recipient === 'string' ? { recipient } : {}) }
   } catch {
     return null
   }
 }
 
-/** The first pricing, current before previous, that asks `quoted` for this path. */
+type QuotedTerms = { current: boolean; pricing: Pricing; recipient?: string }
+
+/** The first terms, current before previous, that ask what was quoted for this path. */
 function findQuotedPricing(
   endpoint: PimpEndpoint,
   previous: PreviousPricing[],
   suffix: string,
-  quoted: string,
-) {
+  quoted: Quote,
+): QuotedTerms | null {
   const now = Date.now()
-  const views: Array<{ current: boolean; pricing: Pricing }> = [
-    { current: true, pricing: endpoint },
-    ...previous.filter((pricing) => pricing.until > now).map((pricing) => ({ current: false, pricing })),
+  const recipient = getPaymentEntry(endpoint, 'usdcbase')?.recipient
+  const views: QuotedTerms[] = [
+    { current: true, pricing: endpoint, recipient },
+    ...previous
+      .filter((pricing) => pricing.until > now)
+      .map((pricing) => ({ current: false, pricing, recipient: pricing.payTo ?? recipient })),
   ]
+  const samePayee = (view: QuotedTerms) =>
+    quoted.recipient === undefined || view.recipient?.toLowerCase() === quoted.recipient.toLowerCase()
   try {
     const path = normalizeRoutePath(suffix || '/')
     return (
       views.find(
-        ({ pricing }) => matchRoutePrice({ ...endpoint, ...priceFields(pricing) }, path)?.priceAtomic === quoted,
+        (view) =>
+          samePayee(view) &&
+          matchRoutePrice({ ...endpoint, ...priceFields(view.pricing) }, path)?.priceAtomic === quoted.amount,
       ) ?? null
     )
   } catch {
@@ -93,10 +105,12 @@ function findQuotedPricing(
   }
 }
 
-/** The endpoint as it was priced then, offering `usdcbase` alone so nothing else can settle. */
-function restrict(endpoint: PimpEndpoint, pricing: Pricing): PimpEndpoint | null {
+/** The endpoint as it was quoted then, offering `usdcbase` alone so nothing else can settle. */
+function restrict(endpoint: PimpEndpoint, { pricing, recipient }: QuotedTerms): PimpEndpoint | null {
   const usdc = getPaymentEntry(endpoint, 'usdcbase')
-  return usdc ? { ...endpoint, ...priceFields(pricing), payments: [usdc] } : null
+  return usdc
+    ? { ...endpoint, ...priceFields(pricing), payments: [{ ...usdc, recipient: recipient ?? usdc.recipient }] }
+    : null
 }
 
 function priceFields({ priceAtomic, routePricesAtomic }: Pricing) {

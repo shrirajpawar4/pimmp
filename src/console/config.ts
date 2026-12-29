@@ -8,6 +8,7 @@ import { getPriceBoundsAtomic } from '../registry.js'
 import { getChallengeTtlSeconds } from '../replay.js'
 import { getProxyTemplates } from '../templates/index.js'
 import type { Bindings, PaymentMethodId } from '../types.js'
+import type { ProviderId } from './providers.js'
 
 export type ConsoleConfig = {
   /** The UI's origin: the only allowed `Origin`, and the sign-in domain and URI. */
@@ -63,9 +64,26 @@ function parseOrigin(value: string | undefined) {
   return url.protocol === 'http:' && LOCAL_HOSTNAMES.has(url.hostname) ? url : null
 }
 
+const PROVIDER_SETTINGS = [
+  ['google', 'PIMP_GOOGLE_CLIENT_ID', 'PIMP_GOOGLE_CLIENT_SECRET'],
+  ['github', 'PIMP_GITHUB_CLIENT_ID', 'PIMP_GITHUB_CLIENT_SECRET'],
+] as const
+
+/** Sign-in providers with both settings, Google first. A half-set one is logged by setting name. */
+export function getProviders(env: Bindings): ProviderId[] {
+  return PROVIDER_SETTINGS.flatMap(([provider, id, secret]) => {
+    if (env[id] && env[secret]) return [provider]
+    if (env[id] || env[secret]) {
+      logError('CONFIG', `${provider} sign-in not offered: ${env[id] ? secret : id} is not set`)
+    }
+    return []
+  })
+}
+
 /** `GET /config`: only what this server has enabled. */
 export function getClientConfig(env: Bindings, config: ConsoleConfig) {
   const bounds = getPriceBoundsAtomic(env)
+  const providers = getProviders(env)
   return {
     apiVersion: 1,
     publicOrigin: config.publicOrigin,
@@ -78,6 +96,7 @@ export function getClientConfig(env: Bindings, config: ConsoleConfig) {
       baseUrl: baseUrlExample,
       routes,
     })),
+    ...(providers.length > 0 ? { providers } : {}),
   }
 }
 

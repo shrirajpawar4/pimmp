@@ -53,8 +53,12 @@ export type LegacyPaymentConfig = UsdcBasePaymentEntry & { tempo?: TempoOfferCon
 /** @deprecated Alias of LegacyPaymentConfig. */
 export type UsdcBasePaymentConfig = LegacyPaymentConfig
 
+/**
+ * Who manages an endpoint; who is paid is in `payments`. `address` is the owner id: a wallet
+ * address, or `acct_…` for a Google or GitHub account.
+ */
 export type EndpointOwner = {
-  type: 'wallet'
+  type: 'wallet' | 'account'
   chainId: number
   address: string
 }
@@ -94,7 +98,8 @@ export type RawStoredEndpoint = Omit<StoredEndpoint, 'owner' | 'payment' | 'paym
 }
 
 export type Pricing = { priceAtomic?: string; routePricesAtomic?: Record<string, string> }
-export type PreviousPricing = Pricing & { until: number }
+/** `payTo` is the `usdcbase` recipient quoted then; absent means the current one. */
+export type PreviousPricing = Pricing & { until: number; payTo?: string }
 
 /** Console-managed record. Superset of StoredEndpoint, so the KV copy stays readable by older Workers. */
 export type ManagedRecord = RawStoredEndpoint & {
@@ -105,6 +110,8 @@ export type ManagedRecord = RawStoredEndpoint & {
   rev: number
   managedAt: number
   previousPricing?: PreviousPricing[]
+  /** When the payout address was last changed in the console. */
+  payoutChangedAt?: number
 }
 
 /** What remains of a deleted endpoint. Holds no secrets; `callCount` keeps the paid total accurate. */
@@ -253,6 +260,12 @@ export type Bindings = {
   PIMP_CONSOLE_ORIGIN?: string
   PIMP_DESTINATION_WALLET?: string
   PIMP_ENDPOINT_ID_LENGTH?: string
+  /** Console sign-in with GitHub. Offered only when both are set. */
+  PIMP_GITHUB_CLIENT_ID?: string
+  PIMP_GITHUB_CLIENT_SECRET?: string
+  /** Console sign-in with Google. Offered only when both are set. */
+  PIMP_GOOGLE_CLIENT_ID?: string
+  PIMP_GOOGLE_CLIENT_SECRET?: string
   PIMP_MAX_PRICE_USDC?: string
   PIMP_MIN_PRICE_USDC?: string
   /** This API's own origin, used to build paid URLs for the console. */

@@ -131,9 +131,9 @@ export function registerIssueRoutes(app: Hono<ConsoleEnv>) {
 }
 
 async function owned(c: ConsoleContext, scope: string, perMinute: number) {
-  const { address } = await requireSession(c)
-  await limit(c, `${scope}:${address.toLowerCase()}`, perMinute)
-  const { record } = await loadOwned(c.env, c.req.param('id'), address)
+  const { owner } = await requireSession(c)
+  await limit(c, `${scope}:${owner.toLowerCase()}`, perMinute)
+  const { record } = await loadOwned(c.env, c.req.param('id'), owner)
   return record.id
 }
 
