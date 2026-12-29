@@ -6,6 +6,7 @@ import { handleGateway } from './gateway.js'
 import {
   MAX_REGISTER_BODY_BYTES,
   RegistrationInternalError,
+  createWalletOwner,
   parseRegisterEndpointInput,
   registerEndpoint,
 } from './registry.js'
@@ -150,7 +151,12 @@ app.get('/p/:id/status', async (c) => {
     ...(partial ? { callCountPartial: true } : { releasedCount }),
     createdAt: endpoint.createdAt,
     originHost: new URL(endpoint.originUrl).host,
-    owner: endpoint.owner,
+    // Never the account that manages it, nor a wallet that is not the one being paid.
+    ...(usdc
+      ? { owner: createWalletOwner(usdc) }
+      : endpoint.owner.type === 'wallet'
+        ? { owner: endpoint.owner }
+        : {}),
     ...(resolved.status === 'paused' ? { status: 'paused' } : {}),
     ...(usdc
       ? {

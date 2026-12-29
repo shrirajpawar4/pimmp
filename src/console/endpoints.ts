@@ -1,7 +1,11 @@
-/** Endpoint API. The owner always comes from the session, never from a request body. */
+/**
+ * Endpoint API. The owner always comes from the session, never from a request body. Who is paid is
+ * stored separately, and changing it needs a recent sign-in.
+ */
 import type { Hono } from 'hono'
 import { Challenge } from 'mppx'
 import { nanoid } from 'nanoid'
+import { getAddress, isAddress, zeroAddress } from 'viem'
 import { z } from 'zod'
 
 import { encryptMap } from '../crypto.js'
@@ -11,16 +15,17 @@ import {
   createManaged,
   deleteManaged,
   getDrainSeconds,
+  moveManaged,
   readDocument,
   removeCopy,
   resolveEndpoint,
   saveManaged,
-  withPricing,
+  usdcRecipient,
+  withTerms,
 } from '../managed.js'
 import { getPaymentAdapter, isKnownPaymentMethod, normalizePaymentMethodId } from '../payments/index.js'
 import {
   MAX_ROUTE_PRICES,
-  createWalletOwner,
   getEndpointIdLength,
   getPriceBoundsAtomic,
   normalizePrice,
@@ -30,15 +35,22 @@ import {
   validateUpstreamHeaders,
 } from '../registry.js'
 import { normalizeRoutePath } from '../routes.js'
+import { execute, executeOne } from '../store.js'
 import type {
   Bindings,
   EndpointPaymentEntry,
   ManagedRecord,
   Pricing,
   Tombstone,
-  UsdcBasePaymentEntry,
 } from '../types.js'
-import { requireSession } from './auth.js'
+import {
+  NONCE_TTL_SECONDS,
+  type SessionInfo,
+  requireFresh,
+  requireSession,
+  verifySignature,
+  walletChallenge,
+} from './auth.js'
 import {
   type ConsoleConfig,
   type WireMethodId,
@@ -55,6 +67,7 @@ import {
   notFound,
   readBody,
 } from './http.js'
+import { checkPayout, parsePayout } from './payout.js'
 import { endpointView, listEndpoints, money, paidUrl } from './views.js'
 
 const READ_PER_MINUTE = 120
@@ -86,7 +99,11 @@ const fields = {
   pricing: pricingSchema,
   methods: z.array(z.enum(['usdcbase', 'x402', 'tempo'])).max(3),
 }
-const createSchema = z.strictObject({ ...fields, credential: fields.credential.optional() })
+const payoutFields = {
+  payout: z.string().max(256).optional(),
+  confirmPayout: z.literal(true).optional(),
+}
+const createSchema = z.strictObject({ ...fields, credential: fields.credential.optional(), ...payoutFields })
 const editSchema = z.strictObject({
   rev: z.number().int(),
   name: fields.name.optional(),
@@ -94,20 +111,22 @@ const editSchema = z.strictObject({
   credential: fields.credential.optional(),
   pricing: fields.pricing.optional(),
   methods: fields.methods.optional(),
+  ...payoutFields,
 })
+const moveKey = (nonce: string) => `pimpp:console:move:${nonce}`
 const emptySchema = z.strictObject({})
 
 export function registerEndpointRoutes(app: Hono<ConsoleEnv>) {
   app.get('/endpoints', async (c) => {
-    const owner = await signedIn(c, 'console-read', READ_PER_MINUTE)
+    const { owner } = await signedIn(c, 'console-read', READ_PER_MINUTE)
     const endpoints = await guard(() => listEndpoints(c.env, c.get('config'), owner))
     return c.json({ endpoints })
   })
 
   app.post('/endpoints', async (c) => {
-    const owner = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
+    const session = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
     const body = await readBody(c, createSchema)
-    const record = await buildRecord(c.env, c.get('config'), owner, body)
+    const record = await buildRecord(c.env, c.get('config'), session, body)
     const result = await guard(() => createManaged(c.env, record))
     if (result === 'limit') throw tooManyEndpoints()
     if (result === 'conflict') throw conflict()
@@ -115,42 +134,99 @@ export function registerEndpointRoutes(app: Hono<ConsoleEnv>) {
   })
 
   app.post('/endpoints/claim', async (c) => {
-    const owner = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
+    const session = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
     const body = await readBody(c, z.strictObject({ endpoint: z.string().max(2048) }))
     const id = parseClaimTarget(body.endpoint, c.get('config'))
-    const result = await guard(() => claimManaged(c.env, id, owner))
-    switch (result.kind) {
-      case 'ok':
-        return c.json(await view(c, result.record))
-      case 'not_owner':
-        throw new ConsoleError(403, 'not_owner', `That endpoint pays a different wallet: ${result.owner}.`, 'endpoint')
-      case 'deleted':
-        throw deleted()
-      case 'limit':
-        throw tooManyEndpoints()
-      default:
-        throw new ConsoleError(
-          404,
-          'not_found',
-          'We could not find that endpoint. If you just created it, wait a minute and try again.',
-          'endpoint',
-        )
+    const result = await guard(() => claimManaged(c.env, id, session.owner))
+    if (result.kind === 'ok') return c.json(await view(c, result.record))
+    if (result.kind === 'not_owner' && session.method !== 'wallet' && result.ownerType === 'wallet') {
+      throw new ConsoleError(
+        403,
+        'wallet_proof_required',
+        paysItsOwner(result)
+          ? `That endpoint pays ${result.owner}. Sign with that wallet to move it here.`
+          : 'Sign with the wallet that manages that endpoint to move it here.',
+        'endpoint',
+      )
     }
+    throw refused(result)
+  })
+
+  app.post('/endpoints/move/challenge', async (c) => {
+    const session = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
+    if (session.method === 'wallet') {
+      throw new ConsoleError(403, 'account_required', 'Sign in with Google or GitHub to move an endpoint.')
+    }
+    const body = await readBody(c, z.strictObject({ endpoint: z.string().max(2048), address: z.string().max(256) }))
+    const id = parseClaimTarget(body.endpoint, c.get('config'))
+    if (!isAddress(body.address, { strict: false }) || body.address.toLowerCase() === zeroAddress) {
+      throw invalidRequest('That is not a wallet address.')
+    }
+    const address = getAddress(body.address.toLowerCase())
+    const { consoleHost, consoleOrigin } = c.get('config')
+    // Whether this wallet manages this endpoint is not revealed until it has signed.
+    const { nonce, message, expiresAt } = walletChallenge(
+      address,
+      consoleHost,
+      consoleOrigin,
+      `Move pimpp endpoint ${id} to the pimpp account signed in here. That account will control it. This costs nothing and moves no money.`,
+    )
+    const stored = JSON.stringify({ address, message, endpoint: id, owner: session.owner })
+    await guard(() => execute(c.env, [['set', moveKey(nonce), stored, { ex: NONCE_TTL_SECONDS }]]))
+    return c.json({ nonce, message, expiresAt })
+  })
+
+  app.post('/endpoints/move', async (c) => {
+    const session = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
+    const body = await readBody(
+      c,
+      z.strictObject({
+        nonce: z.string().regex(/^[a-f0-9]{96}$/),
+        signature: z.string().max(8192).regex(/^0x[0-9a-fA-F]*$/),
+      }),
+    )
+    // Consumed before anything else: each nonce gets exactly one attempt.
+    const stored = await guard(() => executeOne<string | null>(c.env, ['getdel', moveKey(body.nonce)]))
+    const move = stored === null ? null : (JSON.parse(stored) as MoveRequest)
+    if (!move || move.owner !== session.owner) {
+      throw new ConsoleError(401, 'nonce_invalid', 'That request has expired. Start again.')
+    }
+    const signature = body.signature as `0x${string}`
+    const verified = await verifySignature(c.env, move.address, move.message, signature)
+    if (verified === 'unavailable') {
+      throw new ConsoleError(
+        503,
+        'verification_unavailable',
+        'We could not check that signature right now. Try again shortly.',
+      )
+    }
+    if (verified === 'invalid') {
+      throw new ConsoleError(
+        401,
+        'signature_invalid',
+        'That signature does not match. A smart wallet must already have been used on Base.',
+      )
+    }
+    const target = { type: 'account' as const, chainId: 8453, address: session.owner }
+    const result = await guard(() => moveManaged(c.env, move.endpoint, move.address, target))
+    if (result.kind === 'ok') return c.json(await view(c, result.record))
+    if (result.kind === 'conflict') throw conflict()
+    throw refused(result)
   })
 
   app.get('/endpoints/:id', async (c) => {
-    const owner = await signedIn(c, 'console-read', READ_PER_MINUTE)
+    const { owner } = await signedIn(c, 'console-read', READ_PER_MINUTE)
     const { record } = await loadOwned(c.env, c.req.param('id'), owner)
     return c.json(await view(c, record))
   })
 
   app.patch('/endpoints/:id', async (c) => {
-    const owner = await signedIn(c, 'console-write', WRITE_PER_MINUTE)
+    const session = await signedIn(c, 'console-write', WRITE_PER_MINUTE)
     const body = await readBody(c, editSchema)
-    const { raw, record } = await loadOwned(c.env, c.req.param('id'), owner)
+    const { raw, record } = await loadOwned(c.env, c.req.param('id'), session.owner)
     if (record.status === 'deleted') throw deleted()
     if (record.rev !== body.rev) throw conflict()
-    const next = await applyEdit(c.env, c.get('config'), owner, record, body)
+    const next = await applyEdit(c.env, c.get('config'), session, record, body)
     if (!(await guard(() => saveManaged(c.env, raw, next)))) throw conflict()
     return c.json(await view(c, next))
   })
@@ -160,7 +236,7 @@ export function registerEndpointRoutes(app: Hono<ConsoleEnv>) {
     ['resume', 'active'],
   ] as const) {
     app.post(`/endpoints/:id/${action}`, async (c) => {
-      const owner = await signedIn(c, 'console-write', WRITE_PER_MINUTE)
+      const { owner } = await signedIn(c, 'console-write', WRITE_PER_MINUTE)
       await readBody(c, emptySchema)
       const id = c.req.param('id')!
       for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -175,7 +251,7 @@ export function registerEndpointRoutes(app: Hono<ConsoleEnv>) {
   }
 
   app.delete('/endpoints/:id', async (c) => {
-    const owner = await signedIn(c, 'console-write', WRITE_PER_MINUTE)
+    const { owner } = await signedIn(c, 'console-write', WRITE_PER_MINUTE)
     await readBody(c, emptySchema)
     const id = c.req.param('id')
     for (let attempt = 0; attempt < MAX_ATTEMPTS; attempt++) {
@@ -200,7 +276,7 @@ export function registerEndpointRoutes(app: Hono<ConsoleEnv>) {
   })
 
   app.post('/endpoints/:id/test', async (c) => {
-    const owner = await signedIn(c, 'console-check', CHECK_PER_MINUTE)
+    const { owner } = await signedIn(c, 'console-check', CHECK_PER_MINUTE)
     await readBody(c, emptySchema)
     const { record } = await loadOwned(c.env, c.req.param('id'), owner)
     if (record.status !== 'active') {
@@ -237,9 +313,43 @@ async function testEndpoint(c: ConsoleContext, record: ManagedRecord) {
 }
 
 async function signedIn(c: ConsoleContext, scope: string, perMinute: number) {
-  const { address } = await requireSession(c)
-  await limit(c, `${scope}:${address.toLowerCase()}`, perMinute)
-  return address
+  const session = await requireSession(c)
+  await limit(c, `${scope}:${session.owner.toLowerCase()}`, perMinute)
+  return session
+}
+
+type MoveRequest = { address: `0x${string}`; message: string; endpoint: string; owner: string }
+type Refusal = Exclude<Awaited<ReturnType<typeof claimManaged>>, { kind: 'ok' }>
+
+/** Only a wallet that is also the payout recipient is public, so only that one is named. */
+function paysItsOwner(result: Extract<Refusal, { kind: 'not_owner' }>) {
+  return result.ownerType === 'wallet' && result.payout?.toLowerCase() === result.owner.toLowerCase()
+}
+
+/** Why a claim or move did not happen. */
+function refused(result: Refusal) {
+  switch (result.kind) {
+    case 'not_owner':
+      return new ConsoleError(
+        403,
+        'not_owner',
+        paysItsOwner(result)
+          ? `That endpoint pays a different wallet: ${result.owner}.`
+          : 'That endpoint is managed by another account.',
+        'endpoint',
+      )
+    case 'deleted':
+      return deleted()
+    case 'limit':
+      return tooManyEndpoints()
+    default:
+      return new ConsoleError(
+        404,
+        'not_found',
+        'We could not find that endpoint. If you just created it, wait a minute and try again.',
+        'endpoint',
+      )
+  }
 }
 
 function view(c: ConsoleContext, record: ManagedRecord | Tombstone) {
@@ -273,7 +383,7 @@ function parseClaimTarget(value: string, config: ConsoleConfig) {
 async function buildRecord(
   env: Bindings,
   config: ConsoleConfig,
-  owner: string,
+  session: SessionInfo,
   body: z.infer<typeof createSchema>,
 ): Promise<ManagedRecord> {
   const name = parseName(body.name)
@@ -281,14 +391,20 @@ async function buildRecord(
   const headers = body.credential ? parseCredential(body.credential) : {}
   const pricing = parsePricing(body.pricing, env)
   if (body.pricing.mode === 'all' && body.credential && !body.pricing.confirmAllPaths) throw confirmAllPaths()
-  const payments = buildPayments(env, owner, parseMethods(body.methods, env), [])
+  const methods = parseMethods(body.methods, env)
+  const payout = await newPayout(env, session, body)
+  const payments = buildPayments(env, payout, methods, [])
   const now = Date.now()
   return {
     callCount: 0,
     createdAt: now,
     id: nanoid(getEndpointIdLength(env)),
     originUrl,
-    owner: createWalletOwner(payments.find((entry) => entry.method === 'usdcbase') as UsdcBasePaymentEntry),
+    owner: {
+      type: session.method === 'wallet' ? 'wallet' : 'account',
+      chainId: 8453,
+      address: session.owner,
+    },
     payment: toLegacyPaymentMirror(payments),
     payments,
     ...pricing,
@@ -304,7 +420,7 @@ async function buildRecord(
 async function applyEdit(
   env: Bindings,
   config: ConsoleConfig,
-  owner: string,
+  session: SessionInfo,
   record: ManagedRecord,
   body: z.infer<typeof editSchema>,
 ): Promise<ManagedRecord> {
@@ -347,29 +463,61 @@ async function applyEdit(
     throw confirmAllPaths()
   }
 
-  if (body.methods !== undefined) {
+  const methods = body.methods === undefined ? null : parseMethods(body.methods, env)
+
+  // Resending the current address is not a change and needs nothing.
+  let payout: `0x${string}` | null = null
+  const wanted = body.payout?.trim().toLowerCase()
+  if (
+    wanted !== undefined &&
+    normalizeStoredPayments(record).some((entry) => entry.recipient?.toLowerCase() !== wanted)
+  ) {
+    requireFresh(session)
+    payout = parsePayout(body.payout!)
+  }
+
+  const current = usdcRecipient(record)
+  let payments: Array<{ method: string } & Record<string, unknown>> | undefined
+  if (methods || payout) {
     const existing = (
       Array.isArray(record.payments) ? record.payments : normalizeStoredPayments(record)
     ) as Array<{ method: string } & Record<string, unknown>>
-    const payments = buildPayments(env, owner, parseMethods(body.methods, env), existing)
-    next.payments = payments as NonNullable<ManagedRecord['payments']>
-    next.payment = toLegacyPaymentMirror(normalizeStoredPayments({ ...next, payments: next.payments }))
-  }
-
-  if (pricing) {
-    const now = Date.now()
-    const repriced = withPricing(next, pricing, now, getDrainSeconds(env))
-    if (!repriced) {
-      const until = Math.min(...(next.previousPricing ?? []).map((previous) => previous.until).filter((at) => at > now))
-      throw new ConsoleError(
-        429,
-        'too_many_price_changes',
-        'The price changed too many times in a few minutes. Try again shortly.',
-        'price',
-        { 'retry-after': String(Math.max(1, Math.ceil((until - now) / 1000))) },
+    payments = methods
+      ? (buildPayments(env, current ?? record.owner.address, methods, existing) as typeof existing)
+      : existing
+    // Every entry this server understands, disabled ones included; others are left alone.
+    if (payout) {
+      payments = payments.map((entry) =>
+        isKnownPaymentMethod(normalizePaymentMethodId(entry.method)) ? { ...entry, recipient: payout } : entry,
       )
     }
-    next = repriced
+  }
+
+  const now = Date.now()
+  const changed = withTerms(
+    next,
+    { ...(pricing ? { pricing } : {}), ...(payments ? { payments: payments as ManagedRecord['payments'] } : {}) },
+    now,
+    getDrainSeconds(env),
+  )
+  if (!changed) {
+    const until = Math.min(...(next.previousPricing ?? []).map((previous) => previous.until).filter((at) => at > now))
+    throw new ConsoleError(
+      429,
+      'too_many_price_changes',
+      'The price changed too many times in a few minutes. Try again shortly.',
+      'price',
+      { 'retry-after': String(Math.max(1, Math.ceil((until - now) / 1000))) },
+    )
+  }
+  next = changed
+  if (payments) next.payment = toLegacyPaymentMirror(normalizeStoredPayments(next))
+
+  if (payout) {
+    // Last, so that no request with another fault reaches the RPC.
+    const known = payout === session.address || payout.toLowerCase() === current?.toLowerCase()
+    if (!known && !body.confirmPayout) await checkPayout(env, payout)
+    next.payoutChangedAt = now
   }
   return { ...next, rev: record.rev + 1 }
 }
@@ -471,13 +619,24 @@ function parseMethods(methods: WireMethodId[], env: Bindings) {
   return ids
 }
 
+/** The payout address of a new endpoint. A wallet session pays itself unless it says otherwise. */
+async function newPayout(env: Bindings, session: SessionInfo, body: z.infer<typeof createSchema>) {
+  if (body.payout === undefined) {
+    if (session.address) return session.address
+    throw invalidRequest('Enter the address that should be paid.', 'payout')
+  }
+  const payout = parsePayout(body.payout)
+  if (payout !== session.address && !body.confirmPayout) await checkPayout(env, payout)
+  return payout
+}
+
 /**
- * Entries for chosen methods keep their recipient; new ones pay the signed-in wallet. Entries for
- * methods this server has disabled, or does not know, are never dropped.
+ * Entries for chosen methods keep their recipient; new ones pay `payout`. Entries for methods this
+ * server has disabled, or does not know, are never dropped.
  */
 function buildPayments(
   env: Bindings,
-  owner: string,
+  payout: string,
   chosen: EndpointPaymentEntry['method'][],
   existing: Array<{ method: string } & Record<string, unknown>>,
 ) {
@@ -485,7 +644,7 @@ function buildPayments(
   const selected = chosen.map(
     (method) =>
       (existing.find((entry) => idOf(entry) === method) as EndpointPaymentEntry | undefined) ??
-      getPaymentAdapter(method).registration.normalize({ method, recipient: owner }, {}),
+      getPaymentAdapter(method).registration.normalize({ method, recipient: payout }, {}),
   )
   const preserved = existing.filter((entry) => {
     const id = idOf(entry)

@@ -21,6 +21,7 @@ const ERROR_FIELDS = [
   'methods',
   'endpoint',
   'transaction',
+  'payout',
 ] as const
 export type ErrorField = (typeof ERROR_FIELDS)[number]
 

@@ -205,6 +205,18 @@ describe('store commands', () => {
     assert.equal(store.expiresAt('d1'), undefined)
   })
 
+  it('save takes an id off another list, only when it saves', async () => {
+    const { one } = fresh()
+    await one(['save', 'd', 'from', '', 'v1', 1, 'a', 0])
+    await one(['save', 'e', 'to', '', 'v1', 1, 'b', 0])
+    assert.equal(await one(['save', 'd', 'to', 'wrong', 'v2', 2, 'a', 0, 'from']), 0)
+    assert.equal(await one(['save', 'd', 'to', 'v1', 'v2', 2, 'a', 1, 'from']), -1)
+    assert.deepEqual(await one(['members', 'from']), ['a'])
+    assert.equal(await one(['save', 'd', 'to', 'v1', 'v2', 2, 'a', 2, 'from']), 1)
+    assert.deepEqual(await one(['members', 'from']), [])
+    assert.deepEqual(await one(['members', 'to']), ['b', 'a'])
+  })
+
   it('a batch that throws leaves nothing behind', async () => {
     const { store, run } = fresh()
     await assert.rejects(

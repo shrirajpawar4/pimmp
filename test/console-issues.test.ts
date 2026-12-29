@@ -272,6 +272,25 @@ describe('resolving refunds', () => {
   })
 })
 
+describe('a payout change and earlier payments', () => {
+  it('checks an unclear payment against the recipient it recorded', async () => {
+    const t = await setup()
+    const raw = unclearEntry(t.chain, {}, 600)
+    t.redis.lists.set(t.unclear, [raw])
+    const changed = await t.api('PATCH', `/endpoints/${t.id}`, {
+      rev: 1,
+      payout: getAddress(`0x${'3'.repeat(40)}`),
+      confirmPayout: true,
+    })
+    assert.equal(changed.status, 200)
+    const at = Math.floor(Date.parse(JSON.parse(raw).at) / 1000)
+    t.chain.receipts.set(TX, { block: t.chain.blockAtTime(at + 30), logs: [usedLog(), transferLog()] })
+    assert.deepEqual((await t.check(raw, { transaction: TX })).body, { outcome: 'charged', transaction: TX })
+    const stored = JSON.parse(t.list(t.refunds)[0]!)
+    assert.equal(stored.recipient, JSON.parse(raw).recipient)
+  })
+})
+
 describe('checking an unclear payment', () => {
   async function seeded(extra: Json = {}, ageSeconds = 600) {
     const t = await setup()

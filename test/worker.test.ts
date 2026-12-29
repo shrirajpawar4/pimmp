@@ -12,6 +12,7 @@ import { Miniflare, Response as WorkerResponse } from 'miniflare'
 import { Challenge, Credential } from 'mppx'
 import { getAddress, keccak256, pad, toBytes, toHex } from 'viem'
 
+import { FakeOAuth, OAUTH_SETTINGS } from './helpers/fake-oauth.js'
 import { managedRecord } from './helpers/managed-fixtures.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -29,8 +30,24 @@ let upstreamCalls = 0
 let upstreamStatus = 200
 const unexpected: string[] = []
 
-/** Answers every outbound request: the upstream and the Base RPC. */
-async function outbound(request: { url: string; json(): Promise<unknown> }) {
+const oauth = new FakeOAuth()
+const UI = 'https://pimpp.test.ui'
+
+/** Answers every outbound request: the upstream, the Base RPC and the sign-in providers. */
+async function outbound(request: {
+  url: string
+  method: string
+  headers: { get(name: string): string | null }
+  json(): Promise<unknown>
+  text(): Promise<string>
+}) {
+  if (oauth.handles(request as unknown as Request)) {
+    const answer = await oauth.handle(request as unknown as Request)
+    return new WorkerResponse(await answer.text(), {
+      status: answer.status,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
   const url = new URL(request.url)
   if (url.origin === ORIGIN) {
     upstreamCalls += 1
@@ -40,6 +57,7 @@ async function outbound(request: { url: string; json(): Promise<unknown> }) {
     const { id, method, params } = (await request.json()) as { id: number; method: string; params: string[] }
     const reply = (result: unknown) => WorkerResponse.json({ jsonrpc: '2.0', id, result })
     if (method === 'eth_blockNumber') return reply(toHex(100))
+    if (method === 'eth_getCode') return reply('0x')
     if (method === 'eth_getBlockByNumber') {
       return reply({ number: toHex(90), timestamp: toHex(Math.floor(Date.now() / 1000)), transactions: [] })
     }
@@ -75,6 +93,9 @@ function start({ store = true } = {}) {
       BASE_RPC_URL: RPC,
       PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
       PIMP_SECRET: 'a-test-secret-of-at-least-32-bytes!!',
+      PIMP_CONSOLE_ORIGIN: UI,
+      PIMP_PUBLIC_ORIGIN: 'https://pimpp.test',
+      ...OAUTH_SETTINGS,
     },
     outboundService: outbound as never,
   })
@@ -183,6 +204,46 @@ describe('PimppStore in workerd', () => {
     const namespace = await mf.getKVNamespace('ENDPOINTS')
     await namespace.put(record.id, JSON.stringify(record))
     assert.equal((await request('/p/kvonly0001/search')).status, 402)
+  })
+
+  it('signs in with Google, creates an endpoint and quotes the pasted payout', async () => {
+    const post = (path: string, body: object, cookie?: string) =>
+      request(`/console/api${path}`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+        headers: { origin: UI, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
+      })
+    const start = await post('/auth/oauth/start', { provider: 'google' })
+    assert.equal(start.status, 200)
+    const { url } = (await start.json()) as { url: string }
+    const state = start.headers.get('set-cookie')!.split(';')[0]!
+    const back = await mf.dispatchFetch(
+      `https://pimpp.test/console/api/auth/callback/google?${oauth.authorize(url, '12345')}`,
+      { headers: { cookie: state }, redirect: 'manual' },
+    )
+    assert.equal(back.status, 303)
+    assert.equal(back.headers.get('location'), `${UI}/console#/auth/ok`)
+    const session = back.headers.getSetCookie().find((value) => value.startsWith('__Host-pimpp_session='))!
+    const created = await post(
+      '/endpoints',
+      {
+        name: 'Account API',
+        baseUrl: ORIGIN,
+        pricing: { mode: 'all', price: '0.01' },
+        methods: ['usdcbase'],
+        payout: PAYER,
+      },
+      session.split(';')[0],
+    )
+    assert.equal(created.status, 201)
+    const endpoint = (await created.json()) as { id: string }
+    const unpaid = await request(`/p/${endpoint.id}/x`)
+    assert.equal(unpaid.status, 402)
+    const quote = Challenge.fromResponse(
+      new Response(null, { status: 402, headers: { 'www-authenticate': unpaid.headers.get('www-authenticate')! } }),
+    ).request as { recipient: string }
+    assert.equal(quote.recipient, PAYER)
+    assert.deepEqual(unexpected, [])
   })
 
   it('still refuses the spent credential after a restart', async () => {

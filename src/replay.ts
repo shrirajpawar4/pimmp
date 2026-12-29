@@ -199,7 +199,8 @@ export async function getCallCounts(env: Bindings, endpointId: string) {
 /** Signed-in sellers keep these after the daily reserve is reached, so a flood cannot stop a pause. */
 const SELLER_SCOPES = /^console-(read|write|create|check):/
 
-function rateLimitWindow(scope: string, limitPerMinute: number, now: number) {
+/** The limit command for a batch that does more than count. */
+export function rateLimitWindow(scope: string, limitPerMinute: number, now: number) {
   const windowSeconds = 60
   const window = Math.floor(now / 1000 / windowSeconds)
   const command: Command = ['limit', `rl:${scope}:${window}`, limitPerMinute, windowSeconds * 2]

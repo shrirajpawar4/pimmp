@@ -21,7 +21,7 @@ export type Command =
   | ['earn', key: string, field: string, amount: string, since: number]
   | ['earnings', key: string]
   | ['members', index: string]
-  | ['save', doc: string, index: string, expected: string, next: string, score: number, id: string, max: number]
+  | ['save', doc: string, index: string, expected: string, next: string, score: number, id: string, max: number, fromIndex?: string]
   | ['delete', doc: string, drain: string, expected: string, tombstone: string, drainSeconds: number]
   | ['move', from: string, to: string, raw: string, next: string, cap: number, refuseWhenFull: boolean]
 
@@ -244,13 +244,17 @@ export class Store {
       case 'members':
         return this.sql('SELECT id FROM members WHERE list = ? ORDER BY score, id', command[1]).map((row) => row.id)
       case 'save': {
-        const [, doc, index, expected, next, score, id, max] = command
+        const [, doc, index, expected, next, score, id, max, fromIndex] = command
         if ((this.live(doc, now) ?? '') !== expected) return 0
         if (max > 0 && Number(this.sql('SELECT COUNT(*) AS n FROM members WHERE list = ?', index)[0]?.n) >= max) {
           return -1
         }
         this.put(doc, next, null)
         this.sql('INSERT OR IGNORE INTO members (list, id, score) VALUES (?, ?, ?)', index, id, score)
+        // A move takes the id off the previous owner's list in the same transaction.
+        if (fromIndex && fromIndex !== index) {
+          this.sql('DELETE FROM members WHERE list = ? AND id = ?', fromIndex, id)
+        }
         return 1
       }
       case 'delete': {

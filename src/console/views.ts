@@ -285,6 +285,7 @@ export async function endpointView(env: Bindings, config: ConsoleConfig, record:
       queryNames: Object.keys(record.upstreamQuery ?? {}),
     },
     pricing: pricingView(record),
+    ...(record.payoutChangedAt ? { payoutChangedAt: record.payoutChangedAt } : {}),
     methods: normalizeStoredPayments(record).map((entry) => ({
       id: toWireMethod(entry.method),
       recipient: entry.recipient,

@@ -359,37 +359,67 @@ A `usdcbase` buyer pays on chain before retrying, so after a price change, pause
 
 ## Console API
 
-A browser API for sellers: wallet sign-in, endpoint create, edit, pause and delete, payment history, earnings, refunds owed and unclear payments. The UI is a separate site (the landing repo); this Worker serves no pages. The contract is Appendix A of [docs/plans/seller-console.md](docs/plans/seller-console.md).
+A browser API for sellers: sign-in with a wallet, Google or GitHub, endpoint create, edit, pause and delete, payout address, payment history, earnings, refunds owed and unclear payments. The UI is a separate site (the landing repo); this Worker serves no pages. The contract is Appendix A of [docs/plans/seller-console.md](docs/plans/seller-console.md), with the additions in Appendix A of [docs/plans/console-accounts.md](docs/plans/console-accounts.md).
 
 It is **off** unless both variables are set to exact origins (`https`, or `http` on `localhost` / `127.0.0.1`):
 
 | Variable | Production value | Role |
 | --- | --- | --- |
-| `PIMP_CONSOLE_ORIGIN` | `https://pimpp.dev` | The **UI's** origin: the only origin CORS allows, the only accepted `Origin` header, and the sign-in (EIP-4361) domain and URI |
-| `PIMP_PUBLIC_ORIGIN` | `https://api.pimpp.dev` | **This API's** origin: builds paid URLs and recognises them when an endpoint is added |
+| `PIMP_CONSOLE_ORIGIN` | `https://pimpp.dev` | The **UI's** origin: the only origin CORS allows, the only accepted `Origin` header (the sign-in callbacks excepted), and the sign-in (EIP-4361) domain and URI |
+| `PIMP_PUBLIC_ORIGIN` | `https://api.pimpp.dev` | **This API's** origin: builds paid URLs and sign-in redirect URLs, and recognises paid URLs when an endpoint is added |
 
 The two must be on the same site (same registrable domain and scheme), or the browser will not send the session cookie; this is not checked in code. If only one is set, or one is invalid, the console stays off and `CONFIG` is logged. Set them with `wrangler secret put`: they are not secret, but secrets survive `wrangler deploy` and dashboard variables do not.
 
-Who can manage an endpoint: the wallet it pays. **Naming a wallet as `destinationWallet` (or the `usdcbase` recipient) lets that wallet manage the endpoint**, including changing routes and prices that use the stored API key. Endpoints made with the CLI or `/register` are not listed automatically; the seller adds them by id or paid URL while signed in with that wallet. Payments for endpoints made in the console go to the signed-in wallet.
+### Sign-in methods
 
-Sign-in works for ordinary wallets, and for smart-contract wallets already deployed on Base (checked through `BASE_RPC_URL`). Refunds are manual: the seller sends the funds from their own wallet and then marks the record resolved.
+Wallet sign-in is always offered. Google and GitHub are each offered only when both of their settings exist; with one of the two, the provider stays off and `CONFIG` logs the name of the missing setting.
+
+| Setting | Notes |
+| --- | --- |
+| `PIMP_GOOGLE_CLIENT_ID`, `PIMP_GOOGLE_CLIENT_SECRET` | OAuth web client |
+| `PIMP_GITHUB_CLIENT_ID`, `PIMP_GITHUB_CLIENT_SECRET` | OAuth app (not a GitHub App) |
+
+There is no setting for the provider URLs: it would be a sign-in bypass.
+
+**One sign-in, one account.** A Google account, a GitHub account and a wallet are three separate pimpp accounts. Nothing is merged or linked, and no email is requested. Signing in another way shows a different, usually empty, account; sign out and use the original one.
+
+Wallet sign-in works for ordinary wallets, and for smart-contract wallets already deployed on Base (checked through `BASE_RPC_URL`). Sessions last 12 hours.
+
+### Who can manage an endpoint
+
+An endpoint has an **owner**, who manages it, and a **payout address**, which is paid. They are stored separately.
+
+- An endpoint made in the console is owned by the account that made it. A wallet account is paid to that wallet unless it enters another address; a Google or GitHub account must enter one. **Being paid does not give control.**
+- An endpoint made with the CLI or `/register` exists only in KV until someone manages it, and **naming a wallet as `destinationWallet` (or the `usdcbase` recipient) lets that wallet claim it**, including changing routes and prices that use the stored API key. It is not listed automatically; the seller adds it by id or paid URL while signed in with that wallet. From then on only its owner manages it.
+- A Google or GitHub account takes over one endpoint at a time by signing a message with the wallet that manages it. The message names that endpoint. There is no standing wallet link and no move out of a Google or GitHub account.
+
+### Payout address
+
+It must be a `0x` address on Base (mixed case needs a valid checksum). Zero, precompile, burn, Base system and token contract addresses are always refused. A contract on Base, or an address that could not be checked, needs an explicit confirmation; an EIP-7702 delegated account does not.
+
+Changing it needs a sign-in less than 10 minutes old, and sets the recipient of every payment method. A `usdcbase` quote already issued stays payable to the old address until it expires (the same window and limit of five changes as for prices). Tempo and x402 payments that have not settled are refused without moving money and get a new quote at the new address. Refunds owed and unclear payments keep the recipient they recorded.
+
+Refunds are manual: the seller sends the funds from their own wallet and then marks the record resolved.
 
 ### Stored keys
 
-For console-managed endpoints the [store](#storage) is authoritative and KV holds a copy.
+For console-managed endpoints the [store](#storage) is authoritative and KV holds a copy. The copy never holds an account id.
 
 | Key | Content |
 | --- | --- |
 | `pimpp:endpoint:<id>` | managed record, or a tombstone without secrets |
 | `pimpp:endpoint-drain:<id>` | last record of a deleted endpoint, briefly, for payments in flight |
-| `pimpp:owner:<address>:endpoints` | endpoint ids of a wallet (at most 100) |
-| `pimpp:console:nonce:*`, `:session:*`, `:epoch:*` | sign-in state; sessions are stored hashed and last 12 hours |
+| `pimpp:owner:<owner>:endpoints` | endpoint ids of a wallet or account (at most 100) |
+| `pimpp:identity:<provider>:<id>` | the account id of a Google or GitHub user; no expiry |
+| `pimpp:console:nonce:*`, `:move:*`, `:oauth-used:*`, `:session:*`, `:epoch:*` | sign-in and move state; sessions are stored hashed |
 | `pimpp:payments:<id>` | last 500 payments (written even with the console off) |
 | `pimpp:earnings:<id>` | delivered totals per chain and token (written even with the console off) |
 | `calls_refund_owed:<id>` | settled but undelivered calls |
 | `pimpp:resolved:<id>` | resolved refunds and unclear payments, last 1000 |
 
 Payment records and earnings are bookkeeping, not a ledger: a Worker that dies mid-request can miss one.
+
+The identity row is the only personal data stored: a provider name and its numeric user id. No email, name, avatar, login or token. To erase a person, delete their endpoints, then delete the row `pimpp:identity:<provider>:<id>` in Data Studio.
 
 ### Local development
 
@@ -404,15 +434,51 @@ With `curl`, send `Origin: http://localhost:5173` on every call. The cookie beha
 
 ### Release order
 
-1. Landing: deploy its site-wide security headers.
-2. This Worker: deploy with both variables unset. Check `/p`, `/g`, `/register` and `/.well-known/payment`.
-3. Landing: deploy the console page, unlinked.
-4. This Worker: set both variables with `wrangler secret put`, then sign in and check.
-5. Landing: turn on the links.
+1. This Worker, with none of the four sign-in settings. The earlier UI keeps working. Check `/p`, `/register`, `/console/api/config` and a wallet sign-in.
+2. The new UI (wallet only so far, with payout addresses).
+3. With the `/privacy` page live (landing repo), create the two apps below and set the secrets. The buttons appear on the next page load. Sign in with each and change a payout.
 
-To switch the console off, turn the links off, then remove either variable; paid URLs keep working. Later releases deploy the backend first for additions.
+To switch the console off, turn the links off, then remove either origin variable; paid URLs keep working. Later releases deploy the backend first for additions.
 
-**Rollback warning:** an older Worker reads only KV. Managed endpoints keep their last copied settings and deleted ones stay deleted, but **paused endpoints become live**. Before rolling back, list paused endpoints and delete them or warn their sellers.
+### Creating the Google and GitHub apps
+
+No secret goes into the repo, chat or shell history.
+
+**Google** (console.cloud.google.com, Google Auth Platform)
+
+1. Create a project. *Get started*: app name `PIMPP`, support email, audience **External**, contact email. The support email is shown to everyone who signs in; use a shared address or Google Group if you do not want yours shown.
+2. *Branding*: home page `https://pimpp.dev`, privacy policy `https://pimpp.dev/privacy`, authorized domain `pimpp.dev`.
+3. *Clients*, *Create client*, **Web application**. Authorized redirect URI, exactly: `https://api.pimpp.dev/console/api/auth/callback/google`. No JavaScript origins. Copy the id and secret.
+4. *Data access*: add no scopes beyond `openid`. If the first sign-in returns `invalid_scope`, change `GOOGLE_SCOPE` in `src/console/providers.ts` to `openid email`.
+5. *Audience*: press **Publish app** so the status is **In production**.
+
+Verification is not required, because only a basic sign-in scope is used. Without it the Google screen shows the domain instead of the name and logo. To show them, use *Verify branding* (needs `pimpp.dev` verified in Search Console and the privacy page linked from the home page), then *Publish branding*.
+
+**GitHub** (Settings, Developer settings, **OAuth apps**, New OAuth app; not a GitHub App)
+
+1. Name `PIMPP`, homepage `https://pimpp.dev`.
+2. Authorization callback URL, exactly: `https://api.pimpp.dev/console/api/auth/callback/github`.
+3. Leave device flow off and *Expire user access tokens* on. Register, then *Generate a new client secret*.
+
+The GitHub screen names the app's owner; create it under an organization if that should not be a personal account.
+
+**Secrets.** Each command asks for the value; paste it at the prompt, never on the command line. Each takes effect at once.
+
+```bash
+npx wrangler secret put PIMP_GOOGLE_CLIENT_ID --name pimpp
+npx wrangler secret put PIMP_GOOGLE_CLIENT_SECRET --name pimpp
+npx wrangler secret put PIMP_GITHUB_CLIENT_ID --name pimpp
+npx wrangler secret put PIMP_GITHUB_CLIENT_SECRET --name pimpp
+```
+
+### Rollback
+
+- UI only: Google and GitHub sellers see the old wallet page and cannot manage endpoints until it is fixed. Payments continue.
+- Turn one provider off: delete its client id secret. Its open sessions last up to 12 hours; its endpoints keep selling.
+- This Worker to the version before accounts: account sessions are ignored; account endpoints keep selling at their current payout, cannot be managed or claimed, and `/status` shows their opaque `acct_…` id. A buyer who paid an old recipient within the last 6 minutes is not served.
+- `wrangler rollback` cannot go past the version that created the Durable Object class. Losing the object would also lose the identity rows, and with them access to account endpoints.
+
+**Rollback warning:** a Worker from before the Durable Object reads only KV. Managed endpoints keep their last copied settings and deleted ones stay deleted, but **paused endpoints become live**. Before rolling back that far, list paused endpoints and delete them or warn their sellers.
 
 ## Storage
 
@@ -439,10 +505,12 @@ Once the row quota is gone the object cannot start until 00:00 UTC, and a `usdcb
 | `/p/:id/status` | 2 | 0 | 0 |
 | Console sign-in (challenge + verify) | 2 + 4 | 2 + 3 | 2 |
 | Console read | 4 | 1 | 1 |
+| Google or GitHub sign-in (start + callback) | 0 + 4 (reauth 1 + 4) | 3 to 5 | 2 to 3 |
 
 The first delivered payment of an endpoint writes 1 row more, a delivery writes 1 more once the endpoint's 500 payment records are full, and the daily counter adds about 4%. A full `usdcbase` sale (402 plus paid retry) is about 9 calls and 10 rows, so the Free plan carries roughly **9,000 sales a day**.
 
 - One client at the default 120 challenges a minute can reach the reserve in several hours. New sales then stop until 00:00 UTC; quotes already issued are still honoured. Lower `PIMP_CHALLENGE_RATE_LIMIT_PER_MIN` or add a Cloudflare WAF rate rule on `/p/*`.
+- A sign-in callback with a valid state and an invented code uses 1 call and up to 2 rows, at most 10 a minute per IP; `/auth/oauth/start` and callbacks without a valid state cookie use none. Add the WAF rate rule to `/console/api/auth/*` too.
 - Calls cannot be reserved: about 50,000 unpaid requests a day use up the 100,000 calls and stop everything until 00:00 UTC.
 - Other Durable Objects in the same account share these limits, and the counter does not see them.
 - Console list counts read up to 1,000 rows per list. Only real failed payments fill those lists.
@@ -602,6 +670,7 @@ src/
   registry.ts       endpoint registration and validation
   payment.ts        payment challenge and verification helpers
   replay.ts         replay protection
+  console/          seller console API: sign-in, endpoints, payout checks, refunds
   payments/
     usdc-base.ts    pimpp adapter for USDC on Base
     tempo.ts        pimpp adapter for the Tempo charge

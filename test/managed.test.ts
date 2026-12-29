@@ -10,13 +10,15 @@ import {
   endpointDocKey,
   endpointDrainKey,
   getDrainSeconds,
+  moveManaged,
   ownerIndexKey,
   readDocument,
   resolveEndpoint,
   saveManaged,
   withPricing,
+  withTerms,
 } from '../src/managed.js'
-import { updateEndpointEvmOffer, updateEndpointTempoOffer } from '../src/registry.js'
+import { hydrateEndpoint, resolveStoredOwner, updateEndpointEvmOffer, updateEndpointTempoOffer } from '../src/registry.js'
 import { OWNER, managedContext, managedRecord, seedManaged, updateManaged } from './helpers/managed-fixtures.js'
 
 const originalFetch = globalThis.fetch
@@ -210,5 +212,96 @@ describe('withPricing', () => {
   it('does nothing when the pricing is the same', () => {
     const record = managedRecord({ routePricesAtomic: { '/a': '1', '/b': '2' } })
     assert.equal(withPricing(record, { routePricesAtomic: { '/b': '2', '/a': '1' } }, 0, 360), record)
+  })
+})
+
+const ACCOUNT = { type: 'account' as const, chainId: 8453, address: `acct_${'ab'.repeat(16)}` }
+
+describe('account endpoints', () => {
+  it('keeps the account id and the change time out of the KV copy', async () => {
+    const { env, kv } = managedContext()
+    await seedManaged(env, { owner: ACCOUNT, payoutChangedAt: 5 })
+    const copy = kv.store.get('managed001')!
+    assert.ok(!copy.includes(ACCOUNT.address))
+    assert.ok(!copy.includes('payoutChangedAt'))
+    assert.equal(JSON.parse(copy).owner.address, 'account')
+    await updateManaged(env, 'managed001', (record) => ({ ...record, name: 'again' }))
+    assert.ok(!kv.store.get('managed001')!.includes(ACCOUNT.address))
+    assert.equal(JSON.parse((await readDocument(env, 'managed001'))!).owner.address, ACCOUNT.address)
+  })
+
+  it('never gives the KV copy of an account endpoint to the wallet it pays', async () => {
+    const { env, redis } = managedContext()
+    await seedManaged(env, { owner: ACCOUNT })
+    redis.store.delete(endpointDocKey('managed001'))
+    assert.deepEqual(await claimManaged(env, 'managed001', OWNER), { kind: 'not_found' })
+    assert.deepEqual(await moveManaged(env, 'managed001', OWNER, ACCOUNT), { kind: 'not_found' })
+    assert.equal(await readDocument(env, 'managed001'), null)
+  })
+
+  it('is still read by the owner resolution an older Worker uses', async () => {
+    const { env } = managedContext()
+    const record = managedRecord({ owner: ACCOUNT })
+    assert.deepEqual(resolveStoredOwner(record, []), ACCOUNT)
+    assert.deepEqual((await hydrateEndpoint(env, record)).owner, ACCOUNT)
+  })
+
+  it('moves once, keeping everything else, and fixes both lists', async () => {
+    const { env, redis, kv } = managedContext()
+    const extra = { method: 'future', recipient: 'x' }
+    const before = managedRecord()
+    await seedManaged(env, { payments: [...before.payments!, extra] as never, previousPricing: [], status: 'paused' })
+    const seeded = JSON.parse((await readDocument(env, 'managed001'))!)
+
+    const result = await moveManaged(env, 'managed001', OWNER.toLowerCase(), ACCOUNT)
+    assert.equal(result.kind, 'ok')
+    const after = JSON.parse((await readDocument(env, 'managed001'))!)
+    assert.deepEqual(after, { ...seeded, owner: ACCOUNT, rev: 2 })
+    assert.equal(redis.zsets.get(ownerIndexKey(OWNER)), undefined)
+    assert.deepEqual([...redis.zsets.get(ownerIndexKey(ACCOUNT.address))!.keys()], ['managed001'])
+    assert.equal(JSON.parse(kv.store.get('managed001')!).owner.address, 'account')
+    assert.equal((await moveManaged(env, 'managed001', OWNER, ACCOUNT)).kind, 'not_owner')
+  })
+
+  it('answers limit, deleted and conflict without moving', async () => {
+    const full = managedContext()
+    await seedManaged(full.env)
+    full.redis.zsets.set(
+      ownerIndexKey(ACCOUNT.address),
+      new Map(Array.from({ length: MAX_ENDPOINTS_PER_OWNER }, (_, index) => [`old${index}`, index])),
+    )
+    assert.equal((await moveManaged(full.env, 'managed001', OWNER, ACCOUNT)).kind, 'limit')
+    assert.deepEqual([...full.redis.zsets.get(ownerIndexKey(OWNER))!.keys()], ['managed001'])
+
+    const gone = managedContext()
+    const record = await seedManaged(gone.env)
+    await deleteManaged(gone.env, (await readDocument(gone.env, record.id))!, record)
+    assert.equal((await moveManaged(gone.env, record.id, OWNER, ACCOUNT)).kind, 'deleted')
+    assert.equal((await moveManaged(gone.env, record.id, ACCOUNT.address, ACCOUNT)).kind, 'not_found')
+
+    const busy = managedContext()
+    await seedManaged(busy.env)
+    let saves = 0
+    busy.redis.fail = (command) => {
+      if (command[0] !== 'save') return false
+      // Another write lands just before each save.
+      saves += 1
+      const entry = busy.redis.store.get(endpointDocKey('managed001'))!
+      entry.value = JSON.stringify({ ...JSON.parse(entry.value), rev: 100 + saves })
+      return false
+    }
+    assert.equal((await moveManaged(busy.env, 'managed001', OWNER, ACCOUNT)).kind, 'conflict')
+    assert.equal(saves, 3)
+  })
+
+  it('records the old recipient in a single entry when price and payee change together', () => {
+    const record = managedRecord()
+    const payments = record.payments!.map((entry) => ({ ...entry, recipient: `0x${'3'.repeat(40)}` }))
+    const next = withTerms(record, { pricing: { priceAtomic: '5' }, payments: payments as never }, 0, 360)!
+    assert.deepEqual(next.previousPricing, [
+      { routePricesAtomic: { '/search': '10000' }, payTo: OWNER, until: 360_000 },
+    ])
+    assert.equal(next.priceAtomic, '5')
+    assert.equal(next.routePricesAtomic, undefined)
   })
 })

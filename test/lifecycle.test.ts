@@ -1,14 +1,18 @@
 import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, it, mock } from 'node:test'
 import { Challenge, Credential } from 'mppx'
+import { Mppx, evm } from 'mppx/client'
+import { privateKeyToAccount } from 'viem/accounts'
 
 import app from '../src/index.js'
-import { deleteManaged, endpointDrainKey, readDocument, withPricing } from '../src/managed.js'
+import { deleteManaged, endpointDrainKey, readDocument, withPricing, withTerms } from '../src/managed.js'
 import { usdcBaseAdapter } from '../src/payments/index.js'
-import type { ManagedRecord, Pricing } from '../src/types.js'
-import { managedContext, seedManaged, updateManaged } from './helpers/managed-fixtures.js'
+import type { ManagedRecord, Pricing, UsdcBasePaymentEntry } from '../src/types.js'
+import { managedContext, managedRecord, seedManaged, updateManaged } from './helpers/managed-fixtures.js'
 
 const originalFetch = globalThis.fetch
+/** Fixed local test key; it holds nothing. */
+const payer = privateKeyToAccount(`0x${'11'.repeat(32)}`)
 const originalLog = console.log
 const originalError = console.error
 const BASE = 'https://pimpp.test/p/managed001'
@@ -261,5 +265,173 @@ describe('deleted endpoints', () => {
     await remove(env)
     kv.store.set('managed001', copy)
     assert.equal((await app.request(`${BASE}/search`, {}, env)).status, 410)
+  })
+})
+
+describe('payout changes and paid usdcbase buyers', () => {
+  const NEW = '0x3333333333333333333333333333333333333333'
+  const NEWER = '0x7777777777777777777777777777777777777777'
+  const dearer = { routePricesAtomic: { '/search': '20000' } }
+
+  function change(env: Env, terms: { payTo?: string; pricing?: Pricing }, now = Date.now()) {
+    return updateManaged(env, 'managed001', (record) => {
+      const payments = terms.payTo
+        ? record.payments!.map((entry) => ({ ...entry, recipient: terms.payTo }) as UsdcBasePaymentEntry)
+        : undefined
+      return withTerms(record, { pricing: terms.pricing, payments }, now, 360)!
+    })
+  }
+
+  const payee = (response: Response) =>
+    (Challenge.fromResponse(response).request as { recipient: string }).recipient
+
+  /** The recipient the transfer was verified against, for each call. */
+  const verified = () =>
+    (usdcBaseAdapter.verifyTransfer as unknown as ReturnType<typeof mock.fn>).mock.calls.map(
+      (call) => (call.arguments[0] as { request: { recipient: string } }).request.recipient,
+    )
+
+  async function start() {
+    const context = managedContext()
+    const record = await seedManaged(context.env)
+    const challenge = await quote(context.env)
+    return { ...context, record, challenge, old: record.owner.address }
+  }
+
+  for (const [name, build] of [
+    ['usdcbase', credential],
+    ['usdc-base', legacyCredential],
+  ] as const) {
+    it(`delivers a ${name} quote at the old recipient once`, async () => {
+      const t = await start()
+      await change(t.env, { payTo: NEW })
+      const paid = build(t.challenge)
+      const first = await pay(t.env, paid)
+      assert.equal(first.status, 200)
+      assert.equal(first.headers.get('x-pimpp-payment-status'), 'consumed')
+      assert.deepEqual(verified(), [t.old])
+
+      const second = await pay(t.env, paid)
+      assert.equal(second.status, 402)
+      assert.equal(payee(second), NEW)
+      assert.equal(t.upstreamCalls.length, 1)
+    })
+
+    it(`answers a failed old ${name} credential with a quote at the new recipient`, async () => {
+      const t = await start()
+      await change(t.env, { payTo: NEW })
+      const response = await pay(t.env, build(t.challenge, BAD_TXID))
+      assert.equal(response.status, 402)
+      assert.equal(payee(response), NEW)
+    })
+  }
+
+  it('delivers after payout and price changed together', async () => {
+    const t = await start()
+    await change(t.env, { payTo: NEW, pricing: dearer })
+    assert.equal((await pay(t.env, credential(t.challenge))).status, 200)
+    assert.deepEqual(verified(), [t.old])
+  })
+
+  it('delivers every quote after price, then payout, then price', async () => {
+    const t = await start()
+    await change(t.env, { pricing: dearer })
+    const second = await quote(t.env)
+    await change(t.env, { payTo: NEW })
+    const third = await quote(t.env)
+    await change(t.env, { pricing: { routePricesAtomic: { '/search': '30000' } } })
+
+    for (const [challenge, txid] of [
+      [t.challenge, '01'],
+      [second, '02'],
+      [third, '03'],
+    ] as const) {
+      assert.equal((await pay(t.env, credential(challenge, `0x${txid.repeat(32)}`))).status, 200, txid)
+    }
+    assert.deepEqual(verified(), [t.old, t.old, NEW])
+  })
+
+  it('does not forget the first recipient after a second payout change', async () => {
+    const t = await start()
+    await change(t.env, { payTo: NEW })
+    await change(t.env, { payTo: NEWER })
+    assert.equal((await pay(t.env, credential(t.challenge))).status, 200)
+    assert.deepEqual(verified(), [t.old])
+  })
+
+  it('delivers while paused and while draining after a delete', async () => {
+    const paused = await start()
+    await change(paused.env, { payTo: NEW })
+    await updateManaged(paused.env, 'managed001', (record) => ({ ...record, status: 'paused' }))
+    assert.equal((await pay(paused.env, credential(paused.challenge))).status, 200)
+
+    const deleted = await start()
+    await change(deleted.env, { payTo: NEW })
+    await remove(deleted.env)
+    assert.equal((await pay(deleted.env, credential(deleted.challenge))).status, 200)
+  })
+
+  it('refuses the old recipient after the window', async () => {
+    const t = await start()
+    await change(t.env, { payTo: NEW }, Date.now() - 361_000)
+    const response = await pay(t.env, credential(t.challenge))
+    assert.equal(response.status, 402)
+    assert.equal(payee(response), NEW)
+    assert.equal(t.upstreamCalls.length, 0)
+  })
+
+  it('never settles an x402 authorization signed for the old recipient', async () => {
+    const { env, redis, upstreamCalls } = managedContext({ X402_ENABLED: 'true', X402_NETWORK: 'testnet' })
+    const base = await seedManaged(env)
+    await updateManaged(env, base.id, (record) => ({
+      ...record,
+      payments: [...record.payments!, { method: 'evm', recipient: record.owner.address }],
+    }))
+    const unpaid = await app.request(`${BASE}/search`, {}, env)
+    const client = Mppx.create({
+      methods: [evm({ account: payer, currencies: [evm.assets.baseSepolia.USDC], maxAmount: '0.05' })],
+      polyfill: false,
+    })
+    const signed = await client.createCredential(unpaid)
+    await change(env, { payTo: NEW })
+    redis.commands.length = 0
+
+    const response = await app.request(`${BASE}/search`, { headers: { authorization: signed } }, env)
+    assert.equal(response.status, 402)
+    const requote = Challenge.fromResponseList(response).find((entry) => entry.method === 'evm')!
+    assert.equal((requote.request as { recipient: string }).recipient, NEW)
+    // No settlement claim, no facilitator call, no upstream call.
+    assert.equal(redis.commands.filter((command) => String(command[1]).includes('spent:')).length, 0)
+    assert.equal(upstreamCalls.length, 0)
+  })
+
+  it('never settles a tempo credential quoted at the old recipient', async () => {
+    const { env, redis, upstreamCalls } = managedContext({ TEMPO_ENABLED: 'true' })
+    const base = await seedManaged(env)
+    await updateManaged(env, base.id, (record) => ({
+      ...record,
+      payments: [...record.payments!, { method: 'tempo', recipient: record.owner.address }],
+    }))
+    const unpaid = await app.request(`${BASE}/search`, {}, env)
+    const challenge = Challenge.fromResponseList(unpaid).find((entry) => entry.method === 'tempo')!
+    await change(env, { payTo: NEW })
+    redis.commands.length = 0
+
+    const value = Credential.serialize({ challenge, payload: { type: 'transaction', signature: '0x12' } })
+    const response = await app.request(`${BASE}/search`, { headers: { authorization: value } }, env)
+    assert.equal(response.status, 402)
+    const requote = Challenge.fromResponseList(response).find((entry) => entry.method === 'tempo')!
+    assert.equal((requote.request as { recipient: string }).recipient, NEW)
+    assert.equal(upstreamCalls.length, 0)
+  })
+
+  it('gives the sixth change in a window up, and keeps five', () => {
+    let record = managedRecord()
+    for (let index = 1; index <= 5; index++) {
+      record = withTerms(record, { payments: [{ ...record.payments![0]!, recipient: `0x${String(index).repeat(40)}` } as UsdcBasePaymentEntry] }, 1000, 360)!
+    }
+    assert.equal(record.previousPricing!.length, 5)
+    assert.ok(record.previousPricing!.every((previous) => previous.payTo))
+    assert.equal(withTerms(record, { pricing: { priceAtomic: '1' } }, 1000, 360), null)
   })
 })
