@@ -26,6 +26,8 @@ PIMPP is for the simple case:
 npm install
 ```
 
+Node 22.13 or newer.
+
 ## How one paid request works
 
 ```text
@@ -61,7 +63,7 @@ See [SECURITY.md](SECURITY.md) for the security model.
 - Optional Tempo OUSD charge offer (mppx `tempo`) for MPP wallets such as Visa CLI
 - `pimpp` CLI for registration and `402 -> pay -> retry`
 - Optional x402 v2 `exact` offer in USDC on Base (also offered as an MPP `evm` challenge), settled through a facilitator
-- Redis-backed replay protection using atomic transaction-id claims, with release/consume delivery semantics
+- Replay protection in a Cloudflare Durable Object using atomic transaction-id claims, with release/consume delivery semantics
 - `/g/*` gateway: a passthrough discovery proxy to services listed in the `mpp.dev` registry (it does not charge; the upstream service issues its own `402`)
 - agent demo showing how to call a paid endpoint from a tool
 
@@ -96,7 +98,7 @@ Off by default. Both switches must be on for an endpoint to advertise Tempo:
 
 Existing endpoints can opt in without re-registering (without the console API) with `scripts/enable-tempo.ts <endpointId> [recipient]` (dry run; `--apply` writes the KV record; `--disable` removes the offer). The enable scripts refuse endpoints that are managed in the console: change those there.
 
-The 402 then carries one `WWW-Authenticate: Payment` challenge per enabled entry, in list order (with the list above, `usdcbase` first and `tempo` second). The Tempo challenge is `intent="charge"` in OUSD (`0x20c0000000000000000000006a37DA5C996874BE`, 6 decimals, same address on Tempo mainnet chain 4217 and Moderato testnet chain 42431), priced from the route's USDC price one to one. Replay protection for Tempo uses an atomic Upstash-backed mppx store under the `pimpp:tempo:` key prefix; it is independent of the `spent:<txid>` markers used by `usdcbase`. `/.well-known/payment` lists the `tempo` method when enabled.
+The 402 then carries one `WWW-Authenticate: Payment` challenge per enabled entry, in list order (with the list above, `usdcbase` first and `tempo` second). The Tempo challenge is `intent="charge"` in OUSD (`0x20c0000000000000000000006a37DA5C996874BE`, 6 decimals, same address on Tempo mainnet chain 4217 and Moderato testnet chain 42431), priced from the route's USDC price one to one. Replay protection for Tempo uses an atomic mppx store in the gateway's [storage](#storage) under the `pimpp:tempo:` key prefix; it is independent of the `spent:<txid>` markers used by `usdcbase`. `/.well-known/payment` lists the `tempo` method when enabled.
 
 #### Tempo delivery semantics: refund-owed
 
@@ -107,7 +109,7 @@ The Tempo transfer is settled before the request is forwarded, so unlike `usdcba
 | Anything except 5xx/429 | consumed | yes | `consumed` | paid calls +1 |
 | 5xx, 429, network error or timeout | settled, **refund owed** | yes | `refund-owed` | refund record written |
 
-For a network error or timeout the response is the usual `502 {"error":"upstream unavailable","payment":"refund-owed"}` (no retry hint); for 5xx/429 the sanitized upstream response is returned. Refund records are the endpoint owner's to settle (refund the payer from the recipient wallet). Each is a JSON entry in the Redis list `pimpp:refunds:<endpointId>` (newest first, capped at 1000, no TTL) and is also logged as `REFUND`:
+For a network error or timeout the response is the usual `502 {"error":"upstream unavailable","payment":"refund-owed"}` (no retry hint); for 5xx/429 the sanitized upstream response is returned. Refund records are the endpoint owner's to settle (refund the payer from the recipient wallet). Each is a JSON entry in the stored list `pimpp:refunds:<endpointId>` (newest first, capped at 1000, no TTL) and is also logged as `REFUND`:
 
 ```json
 {"at":"2026-12-13T10:00:00.000Z","challengeId":"...","route":"/search","amountAtomic":"10000","currency":"0x20c0...74BE","recipient":"0x...","payer":"0x...","reference":"0x<tx hash>","upstreamStatus":503}
@@ -115,7 +117,13 @@ For a network error or timeout the response is the usual `502 {"error":"upstream
 
 The Tempo offer is **pull mode only** (`supportedModes: ["pull"]`): the payer signs a transaction and the gateway broadcasts it after checking the stored challenge, so funds never move for a credential the gateway would reject. Hash (push) credentials are refused. Resending a Tempo credential that already settled never delivers or refunds twice: mppx recovers the receipt, and the gateway answers `409 {"error":"payment already used","payment":"consumed"}` with `x-pimpp-payment-status: consumed` and the original receipt. Challenge `expires` equals `PIMP_CHALLENGE_TTL_SECONDS`.
 
-Read them with `redis-cli LRANGE pimpp:refunds:<endpointId> 0 -1` (or the Upstash console / REST `LRANGE`). The owner can also read and resolve them through the [console API](#console-api) once the endpoint is in their console. Newer records also carry `chainId` and `method`.
+Read them in the Cloudflare dashboard with the Durable Objects **Data Studio**, object name `main`:
+
+```sql
+SELECT value FROM items WHERE list = 'pimpp:refunds:<endpointId>' ORDER BY seq DESC
+```
+
+These queries use the same [daily quota](#limits) as the gateway. The owner can also read and resolve them through the [console API](#console-api) once the endpoint is in their console. Newer records also carry `chainId` and `method`.
 
 Test the Tempo flow against Moderato testnet with `E2E_TEMPO_PRIVATE_KEY=0x... npx tsx scripts/e2e-tempo.ts <endpoint url> testnet`, and `usdcbase` (real Base USDC) with `scripts/e2e-usdc-base.ts` or `pimpp request`.
 
@@ -169,10 +177,10 @@ The gateway settles **before** it calls the upstream (there is no `/verify` step
 | Settled, upstream 5xx, 429, network error or timeout | upstream status or 502 | `refund-owed` | moved, seller owes a refund (same `pimpp:refunds:<endpointId>` list as Tempo) |
 | Facilitator rejects the payment (for example insufficient funds) | 402 | none | not moved; the authorization may be reused |
 | Authorization already used | 409 `{"error":"payment already used","payment":"consumed"}` | `consumed` | at most once |
-| Redis down, or the facilitator refuses the request | 503 with `retry-after: 5` | none | not moved |
+| Store unavailable, or the facilitator refuses the request | 503 with `retry-after: 5` | none | not moved |
 | Facilitator cannot confirm the result | 503 `{"error":"payment settlement unconfirmed","payment":"unknown",...}`, no `retry-after` | `settlement-unknown` | **unknown; do not pay again** |
 
-The 409 and 503 responses carry no payment challenge. Unconfirmed settlements are logged as `SETTLE` and written to the Redis list `pimpp:settlements-unknown:<endpointId>` (newest first, capped at 1000, no TTL):
+The 409 and 503 responses carry no payment challenge. Unconfirmed settlements are logged as `SETTLE` and written to the stored list `pimpp:settlements-unknown:<endpointId>` (newest first, capped at 1000, no TTL):
 
 ```json
 {"at":"2026-12-29T10:00:00.000Z","amountAtomic":"10000","currency":"0x8335...2913","nonce":"0x...","payer":"0x...","recipient":"0x...","route":"/search","validBefore":"1798540000","transaction":"0x... (only if known)"}
@@ -345,7 +353,7 @@ Worker routes:
 | Active | as described above | unchanged |
 | Paused | 503 `{"error":"endpoint paused"}`, no payment challenge | adds `"status":"paused"` |
 | Deleted | 410 `{"error":"endpoint deleted"}`, no payment challenge | 410 |
-| Redis unreachable | 503 `{"error":"payment service temporarily unavailable"}` with `retry-after: 5` | answered from KV with `callCountPartial` |
+| Store unavailable | 503 `{"error":"payment service temporarily unavailable"}` with `retry-after: 5` | answered from KV with `callCountPartial` |
 
 A `usdcbase` buyer pays on chain before retrying, so after a price change, pause or delete a `usdcbase` credential quoted before the change is still honoured until that quote expires (`PIMP_CHALLENGE_TTL_SECONDS`, plus up to a minute). Tempo and x402 credentials that have not settled are refused without settling.
 
@@ -366,9 +374,9 @@ Who can manage an endpoint: the wallet it pays. **Naming a wallet as `destinatio
 
 Sign-in works for ordinary wallets, and for smart-contract wallets already deployed on Base (checked through `BASE_RPC_URL`). Refunds are manual: the seller sends the funds from their own wallet and then marks the record resolved.
 
-### Redis keys
+### Stored keys
 
-Keep eviction off on the Upstash database: it holds endpoint state. For console-managed endpoints Redis is authoritative and KV holds a copy.
+For console-managed endpoints the [store](#storage) is authoritative and KV holds a copy.
 
 | Key | Content |
 | --- | --- |
@@ -385,7 +393,7 @@ Payment records and earnings are bookkeeping, not a ledger: a Worker that dies m
 
 ### Local development
 
-Run the Worker and the UI, both on `localhost` (mixing it with `127.0.0.1` breaks the cookie), with a development Redis:
+Run the Worker and the UI, both on `localhost` (mixing it with `127.0.0.1` breaks the cookie), no external store is needed (`npm run dev` keeps the Durable Object on disk under `.wrangler/`):
 
 ```bash
 PIMP_CONSOLE_ORIGIN=http://localhost:5173   # the UI dev server
@@ -405,6 +413,48 @@ With `curl`, send `Origin: http://localhost:5173` on every call. The cookie beha
 To switch the console off, turn the links off, then remove either variable; paid URLs keep working. Later releases deploy the backend first for additions.
 
 **Rollback warning:** an older Worker reads only KV. Managed endpoints keep their last copied settings and deleted ones stay deleted, but **paused endpoints become live**. Before rolling back, list paused endpoints and delete them or warn their sellers.
+
+## Storage
+
+Challenges, replay markers, counters, console state and managed endpoint documents live in one SQLite-backed Durable Object (class `PimppStore`, binding `STORE`, object name `main`). Each call from the Worker runs a small batch of commands as one transaction, so claims are atomic. Nothing is retried: after a failed call the gateway fails closed, and a claim that did commit keeps blocking reuse. Reads ignore expired rows; an alarm deletes them later.
+
+The object is created near eastern North America (`locationHint: 'enam'`) and every call is a round trip to it. A paid `usdcbase` retry makes 4 calls before the upstream is called. It is a single point of failure.
+
+### Limits
+
+The Workers Free plan allows, per day (UTC): 100,000 Durable Object requests (each call and each alarm), 5,000,000 rows read and 100,000 rows written (deletes and alarm writes count), with 5 GB stored. On the Free plan exceeding a limit gives errors, not charges; on Workers Paid, usage above the included amounts is billed. KV and the Worker have their own limits: 100,000 KV reads, 1,000 KV writes (so 1,000 registrations) and 100,000 Worker requests a day.
+
+Once the row quota is gone the object cannot start until 00:00 UTC, and a `usdcbase` buyer pays on chain before retrying. So from 70,000 rows written in a day the store refuses work for unpaid, anonymous callers (new challenges, anonymous rate limits, sign-in nonces) with 503. Claims, deliveries, refunds, pause and delete continue on the remaining 30,000. The counter is approximate.
+
+| Flow | Calls | Rows written | Deleted later |
+| --- | --- | --- | --- |
+| Unknown `/p/:id` | 1 | 0 | 0 |
+| Unpaid 402 with n offers | 2 | 1 + n | 1 + n |
+| Refused by a rate limit | 2 on `/p`, 1 on `/register` | 0 | 0 |
+| `usdcbase` paid retry, delivered | 7 (4 before the upstream) | 5 | 1 |
+| `usdcbase`, released | 6 | 3 | 0 |
+| x402 header, delivered | 4 (native `evm`: 5) | 4 | 1 |
+| Tempo (pull), delivered | 9 (5 of them mppx's replay calls) | 5 (2 of them mppx's) | 2 |
+| `/register` | 1 | 1 | 1 |
+| `/p/:id/status` | 2 | 0 | 0 |
+| Console sign-in (challenge + verify) | 2 + 4 | 2 + 3 | 2 |
+| Console read | 4 | 1 | 1 |
+
+The first delivered payment of an endpoint writes 1 row more, a delivery writes 1 more once the endpoint's 500 payment records are full, and the daily counter adds about 4%. A full `usdcbase` sale (402 plus paid retry) is about 9 calls and 10 rows, so the Free plan carries roughly **9,000 sales a day**.
+
+- One client at the default 120 challenges a minute can reach the reserve in several hours. New sales then stop until 00:00 UTC; quotes already issued are still honoured. Lower `PIMP_CHALLENGE_RATE_LIMIT_PER_MIN` or add a Cloudflare WAF rate rule on `/p/*`.
+- Calls cannot be reserved: about 50,000 unpaid requests a day use up the 100,000 calls and stop everything until 00:00 UTC.
+- Other Durable Objects in the same account share these limits, and the counter does not see them.
+- Console list counts read up to 1,000 rows per list. Only real failed payments fill those lists.
+
+### Release and rollback
+
+The class is created by the `v1` migration in `wrangler.toml`. Migrations need `wrangler deploy`; `wrangler versions upload` and gradual deployments do not apply them. Every deploy restarts the object, and calls in flight may answer 503.
+
+- `wrangler rollback` cannot go back past the version that created the class. To undo a later change, roll back to any version after it, or fix forward.
+- Do not deploy a revert that removes `worker.ts`, the binding or the migration.
+- Never add a `deleted_classes` migration: it erases endpoint documents, tombstones and replay markers, and without the markers a payment could be used twice while its quote is open.
+- Restoring the object to an earlier point in time also brings back old claims and pauses. Do it only with payments stopped, and wait at least the challenge TTL plus one hour before resuming.
 
 ## Agent use
 
@@ -447,10 +497,10 @@ PIMP_SECRET=                         # required
 PIMP_DATA_KEY=                       # required, base64-encoded 32-byte key
 BASE_RPC_URL=                        # required for usdcbase verification
 PIMP_DESTINATION_WALLET=             # legacy/local fallback for old endpoint records
-UPSTASH_REDIS_REST_URL=              # required for challenge and replay state
-UPSTASH_REDIS_REST_TOKEN=            # required for challenge and replay state
 PIMP_PRIVATE_KEY=
 ```
+
+Challenge and replay state live in a Durable Object declared in `wrangler.toml`; there is no store to configure. A personal `wrangler.local.toml` needs the same `main`, `[[durable_objects.bindings]]` and `[[migrations]]` entries.
 
 The Worker needs the `nodejs_compat` compatibility flag (set in `wrangler.toml`; add it to any local `wrangler.local.toml` too) because mppx imports `node:util`.
 
@@ -489,7 +539,7 @@ CDP_API_KEY_ID=                       # secret; required for the Coinbase facili
 CDP_API_KEY_SECRET=                   # secret; base64 Ed25519 key
 ```
 
-TTL and polling values must be positive integers. Challenge state, replay prevention, paid-call counters and rate limits use Upstash Redis; replay prevention depends on the atomic `SET ... NX` claim for `spent:<txid>` (txids are lowercased first).
+TTL and polling values must be positive integers. Challenge state, replay prevention, paid-call counters and rate limits use the Durable Object; replay prevention depends on the atomic set-if-absent claim for `spent:<txid>` (txids are lowercased first).
 
 `USDC_BASE_REFERENCE_MODE=required` makes new `usdcbase` challenges carry `referenceStrategy: "calldata-suffix-keccak256"`; the client must append `keccak256(challengeId)` to the USDC `transfer` calldata. It is incompatible with smart-contract / ERC-4337 wallets (the transaction `to` is not the USDC contract). Challenges issued before a mode change are rejected after it.
 
@@ -530,8 +580,6 @@ Runtime Worker secrets still need to exist in Cloudflare before the deployed Wor
 wrangler secret put PIMP_SECRET
 wrangler secret put PIMP_DATA_KEY
 wrangler secret put BASE_RPC_URL
-wrangler secret put UPSTASH_REDIS_REST_URL
-wrangler secret put UPSTASH_REDIS_REST_TOKEN
 ```
 
 `PIMP_DESTINATION_WALLET` is only a legacy/local fallback for old endpoint records. New registrations must pass `destinationWallet` or structured `payment.recipient`.
@@ -547,7 +595,9 @@ npm test
 
 ```text
 src/
-  index.ts          Worker entrypoint
+  worker.ts         Worker entry: the app plus the Durable Object class
+  index.ts          HTTP app and routes
+  store.ts          storage commands, run inside the Durable Object
   proxy.ts          402, verify, forward flow
   registry.ts       endpoint registration and validation
   payment.ts        payment challenge and verification helpers
@@ -582,7 +632,7 @@ Full model: [SECURITY.md](SECURITY.md).
 - Base transfers must be mined after the challenge was issued (and optionally carry a calldata reference)
 - `Authorization`, cookies, `cf-*`, spoofable forwarding headers and hop-by-hop headers are stripped before forwarding upstream; upstream `Set-Cookie` is dropped and responses get `nosniff` plus `Content-Security-Policy: sandbox`
 - localhost, private, reserved, IPv6-literal, single-label and wildcard-DNS origins are blocked at registration and again at proxy time
-- registration and challenge issuance are rate limited per IP via Redis (also add Cloudflare WAF rate limiting)
+- registration and challenge issuance are rate limited per IP via the store (also add Cloudflare WAF rate limiting)
 - logs never contain query-string values
 
 ## License

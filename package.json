@@ -36,7 +36,6 @@
     "test": "tsx --test test/**/*.test.ts packages/usdc-base/test/**/*.test.ts"
   },
   "dependencies": {
-    "@upstash/redis": "^1.35.3",
     "hono": "^4.8.3",
     "mppx": "^0.22.14",
     "nanoid": "^5.1.5",
@@ -47,11 +46,12 @@
     "@cloudflare/workers-types": "^4.20260331.0",
     "@hono/node-server": "^1.19.12",
     "@types/node": "^24.3.0",
+    "miniflare": "4.20260401.0",
     "tsx": "^4.21.0",
     "typescript": "^5.9.2",
     "wrangler": "^4.80.0"
   },
   "engines": {
-    "node": ">=20"
+    "node": ">=22.13"
   }
 }

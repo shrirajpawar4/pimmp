@@ -17,7 +17,7 @@ import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { handleProxyRequest } from '../src/proxy.js'
 import { createWalletOwner, getEndpoint, updateEndpointTempoOffer } from '../src/registry.js'
 import type { Bindings, PimpEndpoint, StoredEndpoint } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -37,7 +37,7 @@ afterEach(() => {
 const BASE_BODY = { baseUrl: 'https://api.example.com/v1', routePricesUsdc: { '/search': '0.01' } }
 
 async function register(env: Bindings, body: Record<string, unknown>) {
-  installFetch(new FakeRedis())
+  installFetch(new TestStore())
   return app.request(
     'https://pimpp.dev/register',
     { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ...BASE_BODY, ...body }) },
@@ -87,7 +87,7 @@ describe('multi-entry registration', () => {
       ],
     })
     const { id } = (await response.json()) as { id: string }
-    const redis = new FakeRedis()
+    const redis = new TestStore()
     installFetch(redis)
     const unpaid = await app.request(`https://pimpp.test/p/${id}/search`, {}, env)
     assert.equal(unpaid.status, 402)
@@ -269,8 +269,8 @@ describe('enable-tempo on a payments record', () => {
 
 describe('verifiedMethod dispatch', () => {
   it('usdcbase verification sets state.verifiedMethod=usdcbase and txid', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     const endpoint = createEndpoint()
     installFetch(redis)
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
@@ -288,8 +288,8 @@ describe('verifiedMethod dispatch', () => {
   })
 
   it('tempo assertChallenge sets verifiedMethod=tempo and challengeId', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv({ TEMPO_ENABLED: 'true' })
+    const redis = new TestStore()
+    const env = createStoreEnv({ TEMPO_ENABLED: 'true' })
     const endpoint = createEndpoint({ tempo: true })
     installFetch(redis)
     const stub = deps()
@@ -308,8 +308,8 @@ describe('verifiedMethod dispatch', () => {
   })
 
   it('a tempo 200 that never reached our hooks answers 409 consumed and never forwards', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv({ TEMPO_ENABLED: 'true' })
+    const redis = new TestStore()
+    const env = createStoreEnv({ TEMPO_ENABLED: 'true' })
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     const endpoint = createEndpoint({ tempo: true })
     const hookless = deps({ callHooks: false })
@@ -323,9 +323,9 @@ describe('verifiedMethod dispatch', () => {
   })
 
   it('resolveVerifiedOffer returns null for a usdcbase credential without verifiedMethod', async () => {
-    const env = createRedisEnv()
+    const env = createStoreEnv()
     const endpoint = createEndpoint()
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const challenge = Challenge.fromResponse(await unpaid(env, endpoint))
     const credential = Credential.serialize({ challenge, payload: { txid: TXID } })
     const request = new Request(`${URL_BASE}/search`, { headers: { authorization: credential } })
@@ -338,8 +338,8 @@ describe('verifiedMethod dispatch', () => {
   })
 
   it('answers 500 and never forwards a paid response without a verified method', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     const endpoint = createEndpoint()
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
@@ -371,9 +371,9 @@ describe('verifiedMethod dispatch', () => {
 
 describe('tempo disabled by env', () => {
   it('yields a usdcbase-only 402 and stores exactly one challenge state', async () => {
-    const redis = new FakeRedis()
+    const redis = new TestStore()
     installFetch(redis)
-    const response = await unpaid(createRedisEnv(), createEndpoint({ tempo: true }))
+    const response = await unpaid(createStoreEnv(), createEndpoint({ tempo: true }))
     assert.equal(response.status, 402)
     assert.deepEqual(Challenge.fromResponseList(response).map((c) => c.method), ['usdcbase'])
     const keys = [...redis.store.keys()].filter((key) => key.startsWith('challenge:'))
@@ -381,13 +381,13 @@ describe('tempo disabled by env', () => {
   })
 
   it('does not deliver a tempo credential against a tempo-disabled endpoint', async () => {
-    const redis = new FakeRedis()
+    const redis = new TestStore()
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     const endpoint = createEndpoint({ tempo: true })
     const stub = deps()
-    const credential = await tempoCredential(createRedisEnv({ TEMPO_ENABLED: 'true' }), endpoint, stub)
+    const credential = await tempoCredential(createStoreEnv({ TEMPO_ENABLED: 'true' }), endpoint, stub)
 
-    const response = await paid(createRedisEnv(), endpoint, credential, stub)
+    const response = await paid(createStoreEnv(), endpoint, credential, stub)
 
     assert.notEqual(response.status, 200)
     assert.equal(upstreamCalls.length, 0)
@@ -398,7 +398,7 @@ describe('proxy payment guards', () => {
   it('answers 410 when no known payment method is stored', async () => {
     const response = await handleProxyRequest(
       new Request(`${URL_BASE}/search`),
-      createRedisEnv(),
+      createStoreEnv(),
       { ...createEndpoint(), payments: [] },
       '/search',
     )
@@ -409,7 +409,7 @@ describe('proxy payment guards', () => {
   it('answers 503 with retry-after when no entry is enabled', async () => {
     const response = await handleProxyRequest(
       new Request(`${URL_BASE}/search`),
-      createRedisEnv(),
+      createStoreEnv(),
       { ...createEndpoint(), payments: [{ method: 'tempo', recipient: TEMPO_RECIPIENT }] },
       '/search',
     )
@@ -420,7 +420,7 @@ describe('proxy payment guards', () => {
 })
 
 describe('discovery from adapters', () => {
-  for (const env of [createRedisEnv(), createRedisEnv({ TEMPO_ENABLED: 'true', TEMPO_NETWORK: 'testnet' })]) {
+  for (const env of [createStoreEnv(), createStoreEnv({ TEMPO_ENABLED: 'true', TEMPO_NETWORK: 'testnet' })]) {
     it(`methods[] equals the enabled adapters' discovery (TEMPO_ENABLED=${env.TEMPO_ENABLED ?? 'unset'})`, async () => {
       const response = await app.request('https://pimpp.dev/.well-known/payment', {}, env)
       const body = (await response.json()) as { methods: unknown[] }
@@ -436,7 +436,7 @@ describe('discovery from adapters', () => {
 function createKvEnv(overrides: Partial<Bindings> = {}) {
   const stored = new Map<string, string>()
   const env = {
-    ...createRedisEnv(overrides),
+    ...createStoreEnv(overrides),
     ENDPOINTS: {
       async get(key: string) {
         return stored.get(key) ?? null

@@ -13,7 +13,7 @@ import { LEGACY_USDC_BASE_METHOD, type Bindings, type PimpEndpoint } from './typ
  *
  * mppx 0.22 rejects hyphenated method ids, so credentials answering a challenge that was issued
  * as `method="usdc-base"` can no longer go through `Mppx`. Such a credential is accepted here
- * only if the challenge id exists in our own Redis challenge store (server-authored state,
+ * only if the challenge id exists in our own challenge store (server-authored state,
  * checked for endpoint, route, expiry and exact payment details by `validateAndConsumePayment`),
  * the transfer verifies on-chain against that stored state, and the txid claim succeeds.
  * Everything downstream (delivery, release/consume, receipt) matches the normal usdcbase path.

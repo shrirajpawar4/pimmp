@@ -21,7 +21,7 @@ const SECURITY_HEADERS: Record<string, string> = {
   'cross-origin-resource-policy': 'same-origin',
 }
 
-// Origin and CORS come before rate limits, sessions and any Redis call.
+// Origin and CORS come before rate limits, sessions and any store call.
 consoleApp.use('*', async (c, next) => {
   const config = getConsoleConfig(c.env)
   if (!config) return c.notFound()

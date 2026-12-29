@@ -13,16 +13,15 @@ import type {
 } from './payments/types.js'
 import { validateOriginUrl } from './registry.js'
 import {
-  checkRateLimit,
   getChallengeRateLimit,
   getChallengeTtlSeconds,
   incrementPaidCalls,
   incrementRefundOwedCalls,
   incrementReleasedCalls,
+  issueChallenges,
   recordPayment,
   recordRefundOwed,
   recordUnknownSettlement,
-  storeChallenge,
   type RefundOwedRecord,
   type UnknownSettlementRecord,
 } from './replay.js'
@@ -153,35 +152,18 @@ export async function handleProxyRequest(
     if (result.challenge.status !== 402) {
       return result.challenge
     }
-    const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
-    try {
-      const limit = await checkRateLimit(
-        env,
-        `challenge:${endpoint.id}:${ip}`,
-        getChallengeRateLimit(env),
-      )
-      if (!limit.allowed) {
-        return jsonResponse({ error: 'rate limit exceeded' }, 429, {
-          'retry-after': String(limit.retryAfter),
-        })
-      }
-    } catch (error) {
-      // Fail open: the challenge store below fails closed if Redis is really down.
-      logWarn('RATELIMIT', `challenge limiter unavailable error=${formatError(error)}`)
-    }
-
     // One 402 can carry several offers; store state for each.
     const challenges = Challenge.fromResponseList(result.challenge)
     const issuedAt = Date.now()
     const pending: Array<{ id: string; state: ChallengeState }> = []
+    const issued: string[] = []
     for (const challenge of challenges) {
       const offer = offers.find((candidate) => candidate.method === challenge.method)
       if (!offer) continue
       const expiresAt = challenge.expires
         ? Date.parse(challenge.expires)
         : issuedAt + getChallengeTtlSeconds(env) * 1000
-      logStage(
-        'CHALLENGE',
+      issued.push(
         `issued id=${endpoint.id} challenge=${challenge.id} method=${offer.method} route=${matchedRoute.path} amount=${offer.storedCharge.amount}`,
       )
       pending.push({
@@ -196,17 +178,32 @@ export async function handleProxyRequest(
         }),
       })
     }
-    if (pending.length === 0) {
-      return result.challenge
-    }
+    // One call counts the request and stores every quote; a refused request stores nothing.
+    const ip = request.headers.get('cf-connecting-ip') ?? 'unknown'
     try {
-      await Promise.all(pending.map((entry) => storeChallenge(env, entry.id, entry.state)))
+      const limit = await issueChallenges(
+        env,
+        `challenge:${endpoint.id}:${ip}`,
+        getChallengeRateLimit(env),
+        pending,
+      )
+      if (!limit.allowed) {
+        return jsonResponse({ error: 'rate limit exceeded' }, 429, {
+          'retry-after': String(limit.retryAfter),
+        })
+      }
     } catch (error) {
+      if (pending.length === 0) {
+        // Nothing to store, so only the limiter is missing: fail open.
+        logWarn('RATELIMIT', `challenge limiter unavailable error=${formatError(error)}`)
+        return result.challenge
+      }
       logError('CHALLENGE', `store failed id=${endpoint.id} error=${formatError(error)}`)
       return jsonResponse({ error: 'payment service temporarily unavailable' }, 503, {
         'retry-after': '5',
       })
     }
+    for (const line of issued) logStage('CHALLENGE', line)
     return result.challenge
   }
 

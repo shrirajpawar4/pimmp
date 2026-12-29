@@ -7,7 +7,7 @@ import { usdcBaseAdapter } from '../src/payments/index.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { createWalletOwner, validateOriginUrl } from '../src/registry.js'
 import type { Bindings } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const WALLET = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
@@ -105,7 +105,7 @@ describe('POST /register validation', () => {
 
   it('rate limits registration per IP', async () => {
     const env = createEnv({ PIMP_REGISTER_RATE_LIMIT_PER_MIN: '2' })
-    const redis = new FakeRedis()
+    const redis = new TestStore()
     const call = () => register(JSON.stringify(valid()), env, redis)
     assert.equal((await call()).status, 200)
     assert.equal((await call()).status, 200)
@@ -115,7 +115,7 @@ describe('POST /register validation', () => {
   })
 
   it('fails closed when the rate limiter backend is unavailable', async () => {
-    const redis = new FakeRedis()
+    const redis = new TestStore()
     redis.fail = () => true
     installFetch(redis)
     const response = await app.request(
@@ -278,7 +278,7 @@ function valid() {
 }
 
 function createEnv(overrides: Partial<Bindings> = {}) {
-  return createRedisEnv({
+  return createStoreEnv({
     ENDPOINTS: createKv(),
     ...overrides,
   })
@@ -296,7 +296,7 @@ function createKv() {
   } as unknown as KVNamespace
 }
 
-async function register(body: string, env: Bindings = createEnv(), redis = new FakeRedis()) {
+async function register(body: string, env: Bindings = createEnv(), redis = new TestStore()) {
   installFetch(redis)
   return app.request('https://pimpp.dev/register', { body, method: 'POST' }, env)
 }

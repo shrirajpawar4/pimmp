@@ -61,7 +61,7 @@ describe('resolving an endpoint', () => {
     assert.equal(statusBody.status, 'paused')
   })
 
-  it('answers 503 when Redis fails, without falling back or calling the upstream', async () => {
+  it('answers 503 when the store fails, without falling back or calling the upstream', async () => {
     const { env, redis, upstreamCalls } = managedContext()
     await seedManaged(env)
     redis.fail = () => true
@@ -116,7 +116,7 @@ describe('managed writes', () => {
 
   it('removes the copy when the save fails', async () => {
     const { env, redis, kv } = managedContext()
-    redis.fail = (command) => String(command[0]).toLowerCase() === 'eval'
+    redis.fail = (command) => String(command[0]).toLowerCase() === 'save'
     await assert.rejects(createManaged(env, managedRecord()))
     assert.equal(kv.store.size, 0)
   })

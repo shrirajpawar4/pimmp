@@ -11,7 +11,8 @@ import {
   handleGateway,
 } from '../src/gateway.js'
 import type { Bindings, MppService } from '../src/types.js'
-import { FakeRedis, installFetch } from './helpers/fake-redis.js'
+import { TestStore, installFetch } from './helpers/test-store.js'
+import { createStoreEnv } from './helpers/test-store.js'
 
 type KvPutOptions = {
   expirationTtl?: number
@@ -334,7 +335,7 @@ describe('index routing', () => {
     })
 
     const gatewayResponse = await app.request('https://pimpp.dev/gateway/services', {}, env)
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const proxyResponse = await app.request('https://pimpp.dev/p/missing/chat', {}, env)
 
     assert.equal(gatewayResponse.status, 200)
@@ -343,7 +344,7 @@ describe('index routing', () => {
   })
 
   it('returns payment metadata from the endpoint status route', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const env = createEnv()
 
     const registerResponse = await app.request(
@@ -442,7 +443,7 @@ describe('index routing', () => {
   })
 
   it('rejects tempo-usd registration with an explicit 400', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const response = await app.request(
       'https://pimpp.dev/register',
       {
@@ -467,7 +468,7 @@ describe('index routing', () => {
   })
 
   it('returns 410 at the proxy for a stored tempo-usd endpoint', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const wallet = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
     const env = createEnv({
       ENDPOINTS: createKvNamespace({
@@ -495,7 +496,7 @@ describe('index routing', () => {
   })
 
   it('rejects registration without a recipient wallet', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const env = createEnv()
     const response = await app.request(
       'https://pimpp.dev/register',
@@ -519,7 +520,7 @@ describe('index routing', () => {
   })
 
   it('returns configured register instructions', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const env = createEnv({
       PIMP_REGISTER_INSTRUCTIONS: 'Configured payment instructions.',
     })
@@ -556,8 +557,7 @@ function createEnv(overrides: Partial<Bindings> = {}): Bindings {
     PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
     PIMP_DESTINATION_WALLET: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
     PIMP_SECRET: 'secret',
-    UPSTASH_REDIS_REST_TOKEN: 'token',
-    UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
+    STORE: createStoreEnv().STORE,
     ...overrides,
   } as Bindings
 }

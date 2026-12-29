@@ -7,6 +7,7 @@ import { USDC_BASE_ADDRESS, USDC_BASE_CHAIN_ID } from '@pimpp/usdc-base'
 import { buildUpstreamUrl, createChallengeState, sanitizeUpstreamResponse } from '../src/proxy.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { parseRegisterEndpointInput, registerEndpoint } from '../src/registry.js'
+import { createStoreEnv } from './helpers/test-store.js'
 
 describe('buildUpstreamUrl', () => {
   it('joins base paths and merges query params', () => {
@@ -54,8 +55,7 @@ describe('registerEndpoint', () => {
         PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
         PIMP_DESTINATION_WALLET: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
         PIMP_SECRET: 'secret',
-        UPSTASH_REDIS_REST_TOKEN: 'token',
-        UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
+        STORE: createStoreEnv().STORE,
       } as unknown as Parameters<typeof registerEndpoint>[0],
       'https://pimpp.fun/register',
       {
@@ -117,8 +117,7 @@ describe('registerEndpoint', () => {
             PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
             PIMP_DESTINATION_WALLET: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
             PIMP_SECRET: 'secret',
-            UPSTASH_REDIS_REST_TOKEN: 'token',
-            UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
+            STORE: createStoreEnv().STORE,
           } as unknown as Parameters<typeof registerEndpoint>[0],
           'https://pimpp.fun/register',
           {

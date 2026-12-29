@@ -4,17 +4,16 @@ import { isAddress } from 'viem'
 import { z } from 'zod'
 
 import { logError } from '../log.js'
-import { MOVE_SCRIPT } from '../managed.js'
 import {
   MAX_REFUND_RECORDS,
   type RefundOwedRecord,
   type UnknownSettlementRecord,
-  getRawRedis,
   incrementRefundOwedCalls,
   recordPayment,
   refundListKey,
   unknownSettlementListKey,
 } from '../replay.js'
+import { execute, executeOne } from '../store.js'
 import type { Bindings, ResolvedRecord } from '../types.js'
 import { requireSession } from './auth.js'
 import { toWireMethod } from './config.js'
@@ -78,14 +77,13 @@ const isResolved = (value: ResolvedRecord) =>
 export function registerIssueRoutes(app: Hono<ConsoleEnv>) {
   app.get('/endpoints/:id/issues', async (c) => {
     const id = await owned(c, 'console-read', READ_PER_MINUTE)
-    const [refunds, unclear, resolved] = await guard(() => {
-      const redis = getRawRedis(c.env)
-      return Promise.all([
-        redis.lrange<string>(refundListKey(id), 0, OPEN_SHOWN - 1),
-        redis.lrange<string>(unknownSettlementListKey(id), 0, OPEN_SHOWN - 1),
-        redis.lrange<string>(resolvedListKey(id), 0, RESOLVED_SHOWN - 1),
-      ])
-    })
+    const [refunds, unclear, resolved] = (await guard(() =>
+      execute(c.env, [
+        ['range', refundListKey(id), OPEN_SHOWN],
+        ['range', unknownSettlementListKey(id), OPEN_SHOWN],
+        ['range', resolvedListKey(id), RESOLVED_SHOWN],
+      ]),
+    )) as [string[], string[], string[]]
     return c.json({
       refunds: await views(refunds, 'refunds', isRefund, refundView),
       unclear: await views(unclear, 'unclear', isUnclear, unclearView),
@@ -194,14 +192,9 @@ async function move(
   cap: number,
   refuseWhenFull: boolean,
 ) {
-  const result = await guard(() =>
-    getRawRedis(env).eval<string[], number>(
-      MOVE_SCRIPT,
-      [from, to],
-      [raw, JSON.stringify(next), String(cap), refuseWhenFull ? '1' : '0'],
-    ),
+  return guard(() =>
+    executeOne<number>(env, ['move', from, to, raw, JSON.stringify(next), cap, refuseWhenFull]),
   )
-  return Number(result)
 }
 
 function issueNotFound() {
@@ -215,7 +208,7 @@ async function findIssue<T>(
   isValid: (value: T) => boolean,
 ) {
   if (!issueId || !/^[a-f0-9]{64}$/.test(issueId)) throw issueNotFound()
-  const entries = await guard(() => getRawRedis(env).lrange<string>(key, 0, -1))
+  const entries = await guard(() => executeOne<string[]>(env, ['range', key, -1]))
   for (const raw of entries) {
     if ((await sha256Hex(raw)) !== issueId) continue
     const record = parseEntry<T>(raw, isValid, key)

@@ -56,16 +56,16 @@ export function errorResponse(c: ConsoleContext, error: ConsoleError) {
 }
 
 /**
- * Error text that is safe to log. Storage client errors quote the command (session hashes,
- * encrypted values); viem errors quote the RPC URL, which may hold a key, and the request body.
+ * Error text that is safe to log. viem errors quote the RPC URL, which may hold a key, and the
+ * request body.
  */
 export function safeDetail(error: unknown) {
   if (!(error instanceof Error)) return 'unknown error'
   const { shortMessage } = error as { shortMessage?: string }
-  return `${error.name}: ${(shortMessage ?? error.message.split(', command was')[0]!).slice(0, 200)}`
+  return `${error.name}: ${(shortMessage ?? error.message).slice(0, 200)}`
 }
 
-/** Runs a Redis or KV operation; a failure answers 503. */
+/** Runs a store or KV operation; a failure answers 503. */
 export async function guard<T>(operation: () => Promise<T>): Promise<T> {
   try {
     return await operation()

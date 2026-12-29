@@ -1,7 +1,7 @@
 import app from '../../src/index.js'
 import type { Bindings } from '../../src/types.js'
 import { FakeKv } from './fake-kv.js'
-import { FakeRedis, createRedisEnv, installFetch } from './fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './test-store.js'
 import { privateKeyToAccount, generatePrivateKey } from 'viem/accounts'
 
 export const UI = 'https://pimpp.dev'
@@ -12,9 +12,9 @@ export function consoleContext(
   upstream: (request: Request) => Promise<Response> | Response = () =>
     new Response('unexpected fetch', { status: 599 }),
 ) {
-  const redis = new FakeRedis()
+  const redis = new TestStore()
   const kv = new FakeKv()
-  const env = createRedisEnv({
+  const env = createStoreEnv({
     ENDPOINTS: kv.namespace,
     PIMP_CONSOLE_ORIGIN: UI,
     PIMP_PUBLIC_ORIGIN: API,

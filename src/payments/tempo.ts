@@ -6,7 +6,7 @@ import { tempo as tempoMainnetChain, tempoModerato as tempoTestnetChain } from '
 import { z } from 'zod'
 
 import { getChallenge } from '../replay.js'
-import { createTempoReplayStore, getTempoRedis } from '../tempo-store.js'
+import { createTempoReplayStore, getTempoBackend } from '../tempo-store.js'
 import type { Bindings, MatchedRoute, PaymentCharge, PimpEndpoint } from '../types.js'
 import { type PaymentMethodAdapter, assertEntry } from './types.js'
 
@@ -238,7 +238,7 @@ export const tempoAdapter: PaymentMethodAdapter<'tempo'> = {
         },
       },
       recipient: entry.recipient,
-      store: createTempoReplayStore(getTempoRedis(env)),
+      store: createTempoReplayStore(getTempoBackend(env)),
     })
   },
   isRecoveredReplay: (state) => state.settledNow !== true,

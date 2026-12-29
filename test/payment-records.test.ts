@@ -14,7 +14,7 @@ import { handleProxyRequest } from '../src/proxy.js'
 import { createWalletOwner } from '../src/registry.js'
 import type { Bindings, PaymentRecord, PimpEndpoint } from '../src/types.js'
 import { OWNER } from './helpers/managed-fixtures.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -133,8 +133,8 @@ function setup(
   overrides: Partial<Bindings> = {},
   upstream: () => Response = () => new Response('ok'),
 ) {
-  const redis = new FakeRedis()
-  const env = createRedisEnv(overrides)
+  const redis = new TestStore()
+  const env = createStoreEnv(overrides)
   installFetch(redis, upstream)
   const usdc = createDefaultUsdcBasePayment(OWNER)
   const endpoint: PimpEndpoint = {

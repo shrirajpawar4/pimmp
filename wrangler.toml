@@ -1,5 +1,5 @@
 name = "pimpp"
-main = "src/index.ts"
+main = "src/worker.ts"
 compatibility_date = "2026-04-02"
 # mppx imports node:util (isDeepStrictEqual); the Worker fails to start without this.
 compatibility_flags = ["nodejs_compat"]
@@ -11,6 +11,15 @@ id = "replace-me"
 [[kv_namespaces]]
 binding = "GATEWAY_CACHE"
 id = "replace-me"
+
+# Challenges, replay markers, counters, console state and managed endpoints live in one object.
+[[durable_objects.bindings]]
+name = "STORE"
+class_name = "PimppStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["PimppStore"]
 
 # mppx lazily imports the MCP SDK for its (unused) MCP transport; stub it out of the bundle.
 [alias]

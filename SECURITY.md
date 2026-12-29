@@ -26,7 +26,7 @@ Do not open public issues for security problems. Include reproduction steps and 
 
 | Threat | Control | Status |
 | --- | --- | --- |
-| Replay via txid casing | Strict txid format, lowercase normalization, atomic `SET NX` claim, legacy-key check | fixed |
+| Replay via txid casing | Strict txid format, lowercase normalization, atomic set-if-absent claim, legacy-key check | fixed |
 | Historical or foreign Base transfer reuse | Block time must be at or after challenge issuance minus 30 s; spent markers kept >= challenge TTL + 3600 s (default 30 days); optional calldata reference (`USDC_BASE_REFERENCE_MODE=required`) | fixed / opt-in |
 | Forged price | mppx HMAC-bound challenge, stored challenge re-compared to current route price | existing |
 | Paying for a failed delivery | Release on network error, timeout, 5xx and 429; no receipt | fixed |
@@ -34,8 +34,8 @@ Do not open public issues for security problems. Include reproduction steps and 
 | Cross-tenant cookies and active content | On `/p/*` and `/g/*`: strip `cookie`, drop `set-cookie`, `service-worker-allowed` and `clear-site-data`, add `nosniff` and CSP `sandbox` | fixed |
 | Header injection | Header name and value validation at registration | fixed |
 | Secret leakage in logs | Logs never contain query strings or upstream URLs with queries | fixed |
-| Abuse | Redis rate limits for `/register` and challenge issuance | fixed |
-| Redis outage | Verification fails closed; challenge store failure returns 503 | fixed |
+| Abuse | Per-IP rate limits in the store for `/register` and challenge issuance | fixed |
+| Store outage | Verification fails closed; challenge store failure returns 503 | fixed |
 | Redeeming an x402 settlement again as a `usdcbase` txid (same chain and token) | `usdcbase` rejects any receipt in which USDC emitted `AuthorizationUsed`, wherever it sits among the logs. As a result, direct EIP-3009 payments (`transferWithAuthorization` or `receiveWithAuthorization`, including through a relayer) are not accepted by `usdcbase`, whether or not x402 is enabled | fixed |
 | Reuse of an x402 authorization | Atomic claim on chain, token, payer and nonce before settlement | fixed |
 | Charging a payer twice after an unclear settlement | Only a definite rejection gets a new 402; otherwise 409 or 503 without a challenge, and the claim is kept | fixed |
@@ -43,7 +43,7 @@ Do not open public issues for security problems. Include reproduction steps and 
 
 | A cheap quote buying a dearer route through the legacy `usdc-base` path | The stored challenge's route must equal the requested route | fixed |
 | Old prices surviving a change | A replaced price is honoured only for `usdcbase` credentials, until the quote window closes; a failed one is answered at the current price, never with a new quote at the old one. Paused and deleted endpoints never settle Tempo or x402 | console |
-| Stale or resurrected endpoint state | Redis is authoritative for managed endpoints, writes are compare-and-swap, a Redis failure answers 503 rather than using the KV copy, delete leaves a tombstone | console |
+| Stale or resurrected endpoint state | The store is authoritative for managed endpoints, writes are compare-and-swap, a store failure answers 503 rather than using the KV copy, delete leaves a tombstone | console |
 
 ### Console API
 
@@ -56,7 +56,7 @@ Off unless `PIMP_CONSOLE_ORIGIN` and `PIMP_PUBLIC_ORIGIN` are both set.
 - Stored keys are never returned, and changing the base URL requires entering the key again or removing it. Base URLs are SSRF-checked on create, edit and every proxied request.
 - Rate limits fail closed. Refund and unclear records are moved atomically.
 
-Primary rate-limit control should be Cloudflare WAF rules in front of the Worker; the Redis limiter is a backstop.
+Primary rate-limit control should be Cloudflare WAF rules in front of the Worker; the store's limiter is a backstop.
 
 ## Residual risks
 
@@ -73,5 +73,7 @@ Primary rate-limit control should be Cloudflare WAF rules in front of the Worker
 - **Challenge on failed `usdcbase` verification.** When a credential fails verification, mppx answers 500 with a `WWW-Authenticate` challenge that the gateway never stored. A client that paid that challenge would not be served. (Not sent for replaced prices or paused endpoints.)
 - **Encryption without AAD.** Anyone with KV write access can swap encrypted header/query ciphertexts between records. The format is unchanged.
 - **Provider misconfiguration.** Upstream 401/403/404 responses consume the payment.
+- **Daily storage quota.** On the Workers Free plan the store has daily request and row limits. Unpaid traffic can use them up: at 70,000 rows written new quotes stop until 00:00 UTC (issued quotes are still honoured), and about 50,000 unpaid requests use up the 100,000 calls and stop everything, including paid retries of `usdcbase` transfers already sent. Keep WAF rate rules on `/p/*`. Other Durable Objects in the account share the limits.
+- **One storage object.** All state is in a single Durable Object; while it is unreachable, payments answer 503. Removing its class or restoring it to an earlier time loses or revives replay claims.
 
 Note, 2026-12-12: tempo-usd removed (no endpoints used it).

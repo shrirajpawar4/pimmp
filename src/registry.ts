@@ -415,7 +415,7 @@ export async function updateEndpointTempoOffer(
   return { after: payment.tempo, before }
 }
 
-/** The Redis document is authoritative for console-managed endpoints: a KV write would be ignored. */
+/** The stored document is authoritative for console-managed endpoints: a KV write would be ignored. */
 function assertNotManaged(record: RawStoredEndpoint, id: string) {
   if (typeof (record as { rev?: unknown }).rev === 'number') {
     throw new Error(`endpoint ${id} is managed in the console; change it there`)

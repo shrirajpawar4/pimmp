@@ -264,11 +264,10 @@ export type Bindings = {
   PIMP_SERVICE_NAME?: string
   PIMP_SPENT_TTL_SECONDS?: string
   PIMP_UPSTREAM_TIMEOUT_MS?: string
+  STORE: DurableObjectNamespace
   TEMPO_ENABLED?: string
   TEMPO_NETWORK?: string
   TEMPO_RPC_URL?: string
-  UPSTASH_REDIS_REST_TOKEN: string
-  UPSTASH_REDIS_REST_URL: string
   USDC_BASE_REFERENCE_MODE?: string
   USDC_CONFIRMATION_BLOCKS?: string
   USDC_CONFIRMATION_POLL_ATTEMPTS?: string

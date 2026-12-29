@@ -25,7 +25,7 @@ import {
   updateEndpointTempoOffer,
 } from '../src/registry.js'
 import type { Bindings, ChallengeState, PimpEndpoint, StoredEndpoint } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -112,7 +112,7 @@ describe('tempo registration', () => {
   })
 
   it('rejects an invalid tempo recipient with a 400', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const response = await app.request(
       'https://pimpp.dev/register',
       {
@@ -130,7 +130,7 @@ describe('tempo registration', () => {
   })
 
   it('still rejects the removed tempo-usd method id', async () => {
-    installFetch(new FakeRedis())
+    installFetch(new TestStore())
     const response = await app.request(
       'https://pimpp.dev/register',
       {
@@ -222,7 +222,7 @@ describe('usdcbase rename compatibility', () => {
   })
 
   it('loads a stored usdc-base record as usdcbase and offers method="usdcbase"', async () => {
-    const redis = new FakeRedis()
+    const redis = new TestStore()
     const env = createKvEnv()
     const endpoint = createEndpoint()
     const legacy = {
@@ -246,7 +246,7 @@ describe('usdcbase rename compatibility', () => {
     const endpoint = { ...createEndpoint(), payments: [] }
     const response = await handleProxyRequest(
       new Request(`${URL_BASE}/search`),
-      createRedisEnv(),
+      createStoreEnv(),
       endpoint as unknown as PimpEndpoint,
       '/search',
     )
@@ -436,7 +436,7 @@ describe('tempo delivery', () => {
     assert.equal(redis.get('calls:ep1'), null)
     assert.equal(redis.get('calls_released:ep1'), null)
     assert.ok(logs.some((line) => line.includes('REFUND')))
-    assert.equal(redis.commands.some((command) => String(command[0]).toLowerCase() === 'eval'), false)
+    assert.equal(redis.commands.some((command) => ['cas', 'releaseOwned'].includes(String(command[0]))), false)
   })
 
   it('records a refund for a network failure with the existing 502 shape and no retry hint', async () => {
@@ -589,15 +589,15 @@ describe('challenge expiry and tempo modes', () => {
 })
 
 function setup(envOverrides: Partial<Bindings> = {}, _unused = false) {
-  const redis = new FakeRedis()
-  const env = createRedisEnv(envOverrides)
+  const redis = new TestStore()
+  const env = createStoreEnv(envOverrides)
   return { env, redis }
 }
 
 function createKvEnv(overrides: Partial<Bindings> = {}) {
   const stored = new Map<string, string>()
   const env = {
-    ...createRedisEnv(overrides),
+    ...createStoreEnv(overrides),
     ENDPOINTS: {
       async get(key: string) {
         return stored.get(key) ?? null
@@ -637,7 +637,7 @@ function createEndpoint(options: { tempo?: boolean } = {}): PimpEndpoint {
   }
 }
 
-function storedState(redis: FakeRedis, challengeId: string) {
+function storedState(redis: TestStore, challengeId: string) {
   const raw = redis.get(`challenge:${challengeId}`)
   assert.ok(raw, `no stored state for ${challengeId}`)
   return JSON.parse(raw) as ChallengeState
