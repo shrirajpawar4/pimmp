@@ -12,7 +12,7 @@ import { Miniflare, Response as WorkerResponse } from 'miniflare'
 import { Challenge, Credential } from 'mppx'
 import { getAddress, keccak256, pad, toBytes, toHex } from 'viem'
 
-import { FakeOAuth, OAUTH_SETTINGS } from './helpers/fake-oauth.js'
+import { FakePrivy, PRIVY_SETTINGS } from './helpers/fake-privy.js'
 import { managedRecord } from './helpers/managed-fixtures.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
@@ -30,10 +30,10 @@ let upstreamCalls = 0
 let upstreamStatus = 200
 const unexpected: string[] = []
 
-const oauth = new FakeOAuth()
+const privy = new FakePrivy()
 const UI = 'https://pimpp.test.ui'
 
-/** Answers every outbound request: the upstream, the Base RPC and the sign-in providers. */
+/** Answers every outbound request: the upstream, the Base RPC and Privy's keys. */
 async function outbound(request: {
   url: string
   method: string
@@ -41,8 +41,8 @@ async function outbound(request: {
   json(): Promise<unknown>
   text(): Promise<string>
 }) {
-  if (oauth.handles(request as unknown as Request)) {
-    const answer = await oauth.handle(request as unknown as Request)
+  if (privy.handles(request)) {
+    const answer = await privy.handle(request)
     return new WorkerResponse(await answer.text(), {
       status: answer.status,
       headers: { 'content-type': 'application/json' },
@@ -95,7 +95,7 @@ function start({ store = true } = {}) {
       PIMP_SECRET: 'a-test-secret-of-at-least-32-bytes!!',
       PIMP_CONSOLE_ORIGIN: UI,
       PIMP_PUBLIC_ORIGIN: 'https://pimpp.test',
-      ...OAUTH_SETTINGS,
+      ...PRIVY_SETTINGS,
     },
     outboundService: outbound as never,
   })
@@ -206,24 +206,16 @@ describe('PimppStore in workerd', () => {
     assert.equal((await request('/p/kvonly0001/search')).status, 402)
   })
 
-  it('signs in with Google, creates an endpoint and quotes the pasted payout', async () => {
+  it('signs in with Privy, creates an endpoint and quotes the pasted payout', async () => {
     const post = (path: string, body: object, cookie?: string) =>
       request(`/console/api${path}`, {
         method: 'POST',
         body: JSON.stringify(body),
         headers: { origin: UI, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) },
       })
-    const start = await post('/auth/oauth/start', { provider: 'google' })
-    assert.equal(start.status, 200)
-    const { url } = (await start.json()) as { url: string }
-    const state = start.headers.get('set-cookie')!.split(';')[0]!
-    const back = await mf.dispatchFetch(
-      `https://pimpp.test/console/api/auth/callback/google?${oauth.authorize(url, '12345')}`,
-      { headers: { cookie: state }, redirect: 'manual' },
-    )
-    assert.equal(back.status, 303)
-    assert.equal(back.headers.get('location'), `${UI}/console#/auth/ok`)
-    const session = back.headers.getSetCookie().find((value) => value.startsWith('__Host-pimpp_session='))!
+    const signedIn = await post('/auth/privy', privy.tokens('12345'))
+    assert.equal(signedIn.status, 200)
+    const session = signedIn.headers.getSetCookie().find((value) => value.startsWith('__Host-pimpp_session='))!
     const created = await post(
       '/endpoints',
       {

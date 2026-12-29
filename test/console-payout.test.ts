@@ -8,7 +8,7 @@ import { getAddress } from 'viem'
 import app from '../src/index.js'
 import type { Bindings } from '../src/types.js'
 import { API, consoleContext } from './helpers/console.js'
-import { OAUTH_SETTINGS } from './helpers/fake-oauth.js'
+import { PRIVY_SETTINGS } from './helpers/fake-privy.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -28,7 +28,7 @@ afterEach(() => {
 })
 
 type Json = Record<string, any>
-type Method = 'wallet' | 'google' | 'github'
+type Method = 'wallet' | 'privy'
 
 const NEW = getAddress('0x3333333333333333333333333333333333333333')
 const CONTRACT = getAddress('0x4444444444444444444444444444444444444444')
@@ -43,7 +43,7 @@ const CREATE = {
 
 async function setup(method: Method = 'wallet', overrides: Partial<Bindings> = {}) {
   const lookups: string[] = []
-  const t = consoleContext({ ...OAUTH_SETTINGS, ...overrides }, async (request) => {
+  const t = consoleContext({ ...PRIVY_SETTINGS, ...overrides }, async (request) => {
     const { id, params } = (await request.json()) as { id: number; params: string[] }
     const address = getAddress(params[0]!)
     lookups.push(address)
@@ -53,7 +53,7 @@ async function setup(method: Method = 'wallet', overrides: Partial<Bindings> = {
     return Response.json({ jsonrpc: '2.0', id, result: code })
   })
   const signIn = async () =>
-    method === 'wallet' ? await t.signIn() : await t.signInWith(method, '555')
+    method === 'wallet' ? await t.signIn() : await t.signInPrivy('555')
   const user = await signIn()
   const api = async (verb: string, path: string, body?: unknown, cookie = user.cookie) => {
     const response = await t.call(verb, path, { body, cookie })
@@ -135,6 +135,17 @@ describe('payout address checks', () => {
     })
   }
 
+  it('words the refusals about a payout address for payouts', async () => {
+    const t = await setup()
+    const sink = await t.api('POST', '/endpoints', { ...CREATE, payout: '0x000000000000000000000000000000000000dEaD' })
+    assert.equal(sink.body.error, 'Money sent to that address is lost. Enter your own wallet address.')
+    const contract = await t.api('POST', '/endpoints', { ...CREATE, payout: CONTRACT })
+    assert.equal(
+      contract.body.error,
+      'That address is a contract on Base. Continue only if it is a smart wallet you control, such as a Safe. Token and exchange contracts lose the money.',
+    )
+  })
+
   it('asks to confirm when no RPC is configured, and keeps the RPC address out of the log', async () => {
     const none = await setup('wallet', { BASE_RPC_URL: '' })
     assert.equal((await none.api('POST', '/endpoints', { ...CREATE, payout: NEW })).body.code, 'confirm_payout')
@@ -153,7 +164,7 @@ describe('payout address checks', () => {
     assert.deepEqual(t.lookups, [])
   })
 
-  for (const method of ['google', 'github'] as const) {
+  for (const method of ['privy'] as const) {
     it(`requires a payout from a ${method} account, which owns the endpoint`, async () => {
       const t = await setup(method)
       const missing = await t.api('POST', '/endpoints', CREATE)
@@ -162,7 +173,7 @@ describe('payout address checks', () => {
       assert.equal(missing.body.error, 'Enter the address that should be paid.')
 
       const view = await t.create()
-      const account = t.redis.get(`pimpp:identity:${method}:555`)!
+      const account = t.redis.get(`pimpp:identity:${method}:did:privy:555`)!
       assert.deepEqual(t.doc(view.id).owner, { type: 'account', chainId: 8453, address: account })
       assert.deepEqual(JSON.parse(t.kv.store.get(view.id)!).owner, {
         type: 'account',
@@ -179,7 +190,7 @@ describe('payout address checks', () => {
 })
 
 describe('changing the payout address', () => {
-  for (const method of ['wallet', 'google', 'github'] as const) {
+  for (const method of ['wallet', 'privy'] as const) {
     it(`needs a ${method} sign-in under 10 minutes old, and nothing else does`, async () => {
       const t = await setup(method)
       const { id } = await t.create()
@@ -204,7 +215,7 @@ describe('changing the payout address', () => {
       const cookie =
         method === 'wallet'
           ? (await t.signIn((t.user as unknown as { account: Parameters<typeof t.signIn>[0] }).account)).cookie
-          : (await t.signInWith(method, '555', { purpose: 'reauth', cookie: t.user.cookie })).cookie
+          : (await t.signInPrivy('555', { purpose: 'reauth', cookie: t.user.cookie })).cookie
       const changed = await t.api('PATCH', `/endpoints/${id}`, { rev: 2, payout: getAddress(`0x${'7'.repeat(40)}`) }, cookie)
       assert.equal(changed.status, 200, JSON.stringify(changed.body))
       assert.equal(changed.body.methods[0].recipient, getAddress(`0x${'7'.repeat(40)}`))

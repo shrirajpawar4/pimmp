@@ -7,7 +7,7 @@ import { ownerIndexKey } from '../src/managed.js'
 import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import type { Bindings } from '../src/types.js'
 import { API, consoleContext } from './helpers/console.js'
-import { OAUTH_SETTINGS } from './helpers/fake-oauth.js'
+import { PRIVY_SETTINGS } from './helpers/fake-privy.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -622,37 +622,37 @@ describe('test call', () => {
   })
 })
 
-describe('moving an endpoint to a Google or GitHub account', () => {
+describe('moving an endpoint to a Privy account', () => {
   const PAYOUT = '0x3333333333333333333333333333333333333333'
 
   async function moving() {
     // No RPC: a wrong signer is simply invalid.
-    const t = await setup({ ...OAUTH_SETTINGS, BASE_RPC_URL: '' })
-    const google = (await t.signInWith('google', '111')).cookie
-    const github = (await t.signInWith('github', '222')).cookie
+    const t = await setup({ ...PRIVY_SETTINGS, BASE_RPC_URL: '' })
+    const first = (await t.signInPrivy('111')).cookie
+    const second = (await t.signInPrivy('222')).cookie
     const { id } = await t.create()
-    const challenge = async (cookie = google, endpoint = id, address: string = t.address) =>
+    const challenge = async (cookie = first, endpoint = id, address: string = t.address) =>
       t.api('POST', '/endpoints/move/challenge', { endpoint, address }, cookie)
     const sign = (message: string) => t.account.signMessage({ message })
-    const move = async (cookie = google, endpoint = id) => {
+    const move = async (cookie = first, endpoint = id) => {
       const { nonce, message } = (await challenge(cookie, endpoint)).body
       return t.api('POST', '/endpoints/move', { nonce, signature: await sign(message) }, cookie)
     }
-    const accountOf = (provider: string, subject: string) => t.redis.get(`pimpp:identity:${provider}:${subject}`)!
-    return { ...t, google, github, id, challenge, sign, move, accountOf }
+    const accountOf = (person: string) => t.redis.get(`pimpp:identity:privy:did:privy:${person}`)!
+    return { ...t, first, second, id, challenge, sign, move, accountOf }
   }
 
   it('asks a wallet proof instead of claiming, naming only a wallet that is also paid', async () => {
     const t = await moving()
     const claim = (cookie: string) => t.api('POST', '/endpoints/claim', { endpoint: t.id }, cookie)
-    const own = await claim(t.google)
+    const own = await claim(t.first)
     assert.equal(own.status, 403)
     assert.equal(own.body.code, 'wallet_proof_required')
     assert.equal(own.body.field, 'endpoint')
     assert.equal(own.body.error, `That endpoint pays ${t.address}. Sign with that wallet to move it here.`)
 
     await t.api('PATCH', `/endpoints/${t.id}`, { rev: 1, payout: PAYOUT, confirmPayout: true })
-    const elsewhere = await claim(t.google)
+    const elsewhere = await claim(t.first)
     assert.equal(elsewhere.body.error, 'Sign with the wallet that manages that endpoint to move it here.')
     const other = await t.signIn()
     const wallet = await claim(other.cookie)
@@ -661,8 +661,8 @@ describe('moving an endpoint to a Google or GitHub account', () => {
     assert.ok(!wallet.text.includes(t.address))
 
     assert.equal((await t.move()).status, 200)
-    assert.equal((await claim(t.google)).status, 200)
-    for (const cookie of [t.github, t.cookie]) {
+    assert.equal((await claim(t.first)).status, 200)
+    for (const cookie of [t.second, t.cookie]) {
       const refused = await claim(cookie)
       assert.equal(refused.body.code, 'not_owner')
       assert.equal(refused.body.error, 'That endpoint is managed by another account.')
@@ -677,14 +677,14 @@ describe('moving an endpoint to a Google or GitHub account', () => {
     assert.deepEqual(moved.body, { ...before, rev: 2 })
     assert.deepEqual((await t.api('GET', '/endpoints')).body, { endpoints: [] })
     assert.equal((await t.api('GET', `/endpoints/${t.id}`)).status, 404)
-    const list = (await t.api('GET', '/endpoints', undefined, t.google)).body.endpoints
+    const list = (await t.api('GET', '/endpoints', undefined, t.first)).body.endpoints
     assert.deepEqual(list.map((entry: Json) => entry.id), [t.id])
     const status = await app.request(`${API}/p/${t.id}/status`, {}, t.env)
     const text = await status.text()
     assert.equal(JSON.parse(text).owner.address, t.address)
-    assert.ok(!text.includes(t.accountOf('google', '111')))
-    assert.ok(!t.kv.store.get(t.id)!.includes(t.accountOf('google', '111')))
-    assert.ok(!logs.some((line) => line.includes(t.accountOf('google', '111'))))
+    assert.ok(!text.includes(t.accountOf('111')))
+    assert.ok(!t.kv.store.get(t.id)!.includes(t.accountOf('111')))
+    assert.ok(!logs.some((line) => line.includes(t.accountOf('111'))))
   })
 
   it('moves an endpoint that exists only in KV', async () => {
@@ -693,9 +693,9 @@ describe('moving an endpoint to a Google or GitHub account', () => {
       'kvonly0001',
       JSON.stringify({ callCount: 0, createdAt: 1, id: 'kvonly0001', originUrl: 'https://api.example.com', priceAtomic: '1000', destinationWallet: t.address }),
     )
-    const moved = await t.move(t.google, `${API}/p/kvonly0001`)
+    const moved = await t.move(t.first, `${API}/p/kvonly0001`)
     assert.equal(moved.status, 200, moved.text)
-    assert.equal((await t.api('GET', '/endpoints/kvonly0001', undefined, t.google)).status, 200)
+    assert.equal((await t.api('GET', '/endpoints/kvonly0001', undefined, t.first)).status, 200)
   })
 
   it('uses a nonce once, and only for the account that asked for it', async () => {
@@ -703,31 +703,31 @@ describe('moving an endpoint to a Google or GitHub account', () => {
     const first = (await t.challenge()).body
     assert.match(first.message, new RegExp(`Move pimpp endpoint ${t.id} to the pimpp account signed in here\\.`))
     const signature = await t.sign(first.message)
-    const stolen = await t.api('POST', '/endpoints/move', { nonce: first.nonce, signature }, t.github)
+    const stolen = await t.api('POST', '/endpoints/move', { nonce: first.nonce, signature }, t.second)
     assert.equal(stolen.status, 401)
     assert.equal(stolen.body.code, 'nonce_invalid')
-    const after = await t.api('POST', '/endpoints/move', { nonce: first.nonce, signature }, t.google)
+    const after = await t.api('POST', '/endpoints/move', { nonce: first.nonce, signature }, t.first)
     assert.equal(after.body.code, 'nonce_invalid')
 
     const second = (await t.challenge()).body
     const good = await t.sign(second.message)
     const body = { nonce: second.nonce, signature: good }
-    assert.equal((await t.api('POST', '/endpoints/move', body, t.google)).status, 200)
-    assert.equal((await t.api('POST', '/endpoints/move', body, t.google)).body.code, 'nonce_invalid')
+    assert.equal((await t.api('POST', '/endpoints/move', body, t.first)).status, 200)
+    assert.equal((await t.api('POST', '/endpoints/move', body, t.first)).body.code, 'nonce_invalid')
   })
 
   it('never takes a sign-in signature for a move, or a move signature for a sign-in', async () => {
     const t = await moving()
     const login = (await (await t.call('POST', '/auth/challenge', { body: { address: t.address } })).json()) as Json
     const loginSignature = await t.sign(login.message)
-    const asMove = await t.api('POST', '/endpoints/move', { nonce: login.nonce, signature: loginSignature }, t.google)
+    const asMove = await t.api('POST', '/endpoints/move', { nonce: login.nonce, signature: loginSignature }, t.first)
     assert.equal(asMove.body.code, 'nonce_invalid')
 
     const move = (await t.challenge()).body
     const moveSignature = await t.sign(move.message)
     const asLogin = await t.call('POST', '/auth/verify', { body: { nonce: move.nonce, signature: moveSignature } })
     assert.equal(((await asLogin.json()) as Json).code, 'nonce_invalid')
-    const wrong = await t.api('POST', '/endpoints/move', { nonce: move.nonce, signature: loginSignature }, t.google)
+    const wrong = await t.api('POST', '/endpoints/move', { nonce: move.nonce, signature: loginSignature }, t.first)
     assert.equal(wrong.body.code, 'signature_invalid')
     assert.equal((await t.api('GET', `/endpoints/${t.id}`)).status, 200)
   })
@@ -735,31 +735,31 @@ describe('moving an endpoint to a Google or GitHub account', () => {
   it('refuses another wallet, a wallet session, a deleted endpoint and a full account', async () => {
     const t = await moving()
     const other = await t.signIn()
-    const { nonce, message } = (await t.challenge(t.google, t.id, other.address)).body
+    const { nonce, message } = (await t.challenge(t.first, t.id, other.address)).body
     const signature = await other.account.signMessage({ message })
-    const refused = await t.api('POST', '/endpoints/move', { nonce, signature }, t.google)
+    const refused = await t.api('POST', '/endpoints/move', { nonce, signature }, t.first)
     assert.equal(refused.status, 403)
     assert.equal(refused.body.code, 'not_owner')
 
     const asWallet = await t.challenge(t.cookie)
     assert.equal(asWallet.status, 403)
     assert.equal(asWallet.body.code, 'account_required')
-    assert.equal((await t.challenge(t.google, t.id, 'nope')).body.code, 'invalid_request')
-    assert.equal((await t.challenge(t.google, 'no spaces', t.address)).body.field, 'endpoint')
-    assert.equal((await t.move(t.google, 'unknown001')).status, 404)
+    assert.equal((await t.challenge(t.first, t.id, 'nope')).body.code, 'invalid_request')
+    assert.equal((await t.challenge(t.first, 'no spaces', t.address)).body.field, 'endpoint')
+    assert.equal((await t.move(t.first, 'unknown001')).status, 404)
 
-    const account = t.accountOf('google', '111')
+    const account = t.accountOf('111')
     t.redis.zsets.set(ownerIndexKey(account), new Map(Array.from({ length: 100 }, (_, i) => [`id${i}`, i])))
     assert.equal((await t.move()).body.code, 'too_many_endpoints')
 
     await t.api('DELETE', `/endpoints/${t.id}`)
-    assert.equal((await t.move(t.github)).status, 410)
+    assert.equal((await t.move(t.second)).status, 410)
   })
 
   it('lets one of two accounts racing for an endpoint win', async () => {
     const t = await moving()
     const requests = await Promise.all(
-      [t.google, t.github].map(async (cookie) => {
+      [t.first, t.second].map(async (cookie) => {
         const { nonce, message } = (await t.challenge(cookie)).body
         return { cookie, body: { nonce, signature: await t.sign(message) } }
       }),
@@ -769,7 +769,7 @@ describe('moving an endpoint to a Google or GitHub account', () => {
     )
     assert.deepEqual(results.map((response) => response.status).sort(), [200, 403])
     const lists = await Promise.all(
-      [t.google, t.github].map(async (cookie) => (await t.api('GET', '/endpoints', undefined, cookie)).body.endpoints.length),
+      [t.first, t.second].map(async (cookie) => (await t.api('GET', '/endpoints', undefined, cookie)).body.endpoints.length),
     )
     assert.deepEqual(lists.sort(), [0, 1])
   })
