@@ -12,11 +12,11 @@ import {
   MAX_REFUND_RECORDS,
   MAX_UNKNOWN_SETTLEMENT_RECORDS,
   earningsKey,
-  getRawRedis,
   paymentListKey,
   refundListKey,
   unknownSettlementListKey,
 } from '../replay.js'
+import { type Command, execute, executeOne } from '../store.js'
 import type { Bindings, ManagedRecord, PaymentRecord, Pricing, Tombstone } from '../types.js'
 import { type ConsoleConfig, toWireMethod } from './config.js'
 
@@ -149,20 +149,19 @@ function callCountOf(record: ManagedRecord | Tombstone) {
 }
 
 export async function listEndpoints(env: Bindings, config: ConsoleConfig, owner: string) {
-  const redis = getRawRedis(env)
-  const ids = await redis.zrange<string[]>(ownerIndexKey(owner), 0, -1)
+  const ids = await executeOne<string[]>(env, ['members', ownerIndexKey(owner)])
   if (ids.length === 0) return []
-  const values = await redis.mget<(string | null)[]>(
-    ...ids.map(endpointDocKey),
-    ...ids.flatMap(counterKeys),
-  )
-  const pipeline = redis.pipeline()
-  for (const id of ids) {
-    pipeline.llen(refundListKey(id))
-    pipeline.llen(unknownSettlementListKey(id))
-    pipeline.lrange(resolvedListKey(id), 0, -1)
-  }
-  const lists = (await pipeline.exec()) as unknown[]
+  const reads: Command[] = [...ids.map(endpointDocKey), ...ids.flatMap(counterKeys)].map((key) => ['get', key])
+  const results = await execute(env, [
+    ...reads,
+    ...ids.flatMap((id): Command[] => [
+      ['len', refundListKey(id)],
+      ['len', unknownSettlementListKey(id)],
+      ['range', resolvedListKey(id), -1],
+    ]),
+  ])
+  const values = results.slice(0, reads.length) as (string | null)[]
+  const lists = results.slice(reads.length)
 
   return ids.flatMap((id, index) => {
     const raw = values[index]
@@ -238,15 +237,14 @@ function paymentViews(entries: string[]) {
 
 export async function endpointView(env: Bindings, config: ConsoleConfig, record: ManagedRecord | Tombstone) {
   const { id } = record
-  const pipeline = getRawRedis(env).pipeline()
-  for (const key of counterKeys(id)) pipeline.get(key)
-  pipeline.llen(refundListKey(id))
-  pipeline.llen(unknownSettlementListKey(id))
-  pipeline.lrange(resolvedListKey(id), 0, -1)
-  pipeline.hgetall(earningsKey(id))
-  pipeline.lrange(paymentListKey(id), 0, RECENT_PAYMENTS - 1)
-  const [calls, released, refundOwed, openRefunds, openUnclear, resolved, earnings, payments] =
-    (await pipeline.exec()) as unknown[]
+  const [calls, released, refundOwed, openRefunds, openUnclear, resolved, earnings, payments] = await execute(env, [
+    ...counterKeys(id).map((key): Command => ['get', key]),
+    ['len', refundListKey(id)],
+    ['len', unknownSettlementListKey(id)],
+    ['range', resolvedListKey(id), -1],
+    ['earnings', earningsKey(id)],
+    ['range', paymentListKey(id), RECENT_PAYMENTS],
+  ])
 
   const activity = {
     calls: Number(calls ?? 0),
@@ -258,7 +256,7 @@ export async function endpointView(env: Bindings, config: ConsoleConfig, record:
   }
   const history = {
     counts: counts(callCountOf(record), activity),
-    earnings: earningsView((earnings as string[] | null) ?? []),
+    earnings: earningsView(earnings as string[]),
     recentPayments: paymentViews(payments as string[]),
   }
 

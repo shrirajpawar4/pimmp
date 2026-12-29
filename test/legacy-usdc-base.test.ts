@@ -8,7 +8,7 @@ import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { handleProxyRequest } from '../src/proxy.js'
 import { createWalletOwner } from '../src/registry.js'
 import type { ChallengeState, PimpEndpoint } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -46,13 +46,13 @@ function legacyHeader(challenge: Challenge.Challenge, txid = TXID, method = 'usd
   return `Payment ${Buffer.from(json).toString('base64url')}`
 }
 
-async function issue(env: ReturnType<typeof createRedisEnv>, endpoint: PimpEndpoint) {
+async function issue(env: ReturnType<typeof createStoreEnv>, endpoint: PimpEndpoint) {
   const response = await handleProxyRequest(new Request(`${URL_BASE}/search`), env, endpoint, '/search')
   assert.equal(response.status, 402)
   return Challenge.fromResponseList(response)[0]!
 }
 
-function paid(env: ReturnType<typeof createRedisEnv>, endpoint: PimpEndpoint, authorization: string) {
+function paid(env: ReturnType<typeof createStoreEnv>, endpoint: PimpEndpoint, authorization: string) {
   return handleProxyRequest(
     new Request(`${URL_BASE}/search`, { headers: { authorization } }),
     env,
@@ -63,8 +63,8 @@ function paid(env: ReturnType<typeof createRedisEnv>, endpoint: PimpEndpoint, au
 
 describe('legacy usdc-base credential transition', () => {
   it('accepts a legacy credential for a stored challenge, delivers and consumes', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
     const endpoint = createEndpoint()
@@ -81,8 +81,8 @@ describe('legacy usdc-base credential transition', () => {
   })
 
   it('accepts a challenge stored before the rename (state says usdc-base)', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     installFetch(redis, () => new Response('ok'))
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
     const endpoint = createEndpoint()
@@ -96,8 +96,8 @@ describe('legacy usdc-base credential transition', () => {
   })
 
   it('releases the payment when the upstream fails, like the normal path', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     installFetch(redis, () => new Response('down', { status: 503 }))
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
     const endpoint = createEndpoint()
@@ -111,8 +111,8 @@ describe('legacy usdc-base credential transition', () => {
   })
 
   it('rejects a legacy credential whose challenge id is unknown', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     const verify = mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
     const endpoint = createEndpoint()
@@ -126,8 +126,8 @@ describe('legacy usdc-base credential transition', () => {
   })
 
   it('rejects a legacy credential replaying a spent txid', async () => {
-    const redis = new FakeRedis()
-    const env = createRedisEnv()
+    const redis = new TestStore()
+    const env = createStoreEnv()
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
     const endpoint = createEndpoint()

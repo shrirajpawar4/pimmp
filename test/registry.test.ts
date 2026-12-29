@@ -14,6 +14,7 @@ import {
   validateOriginUrl,
   updateEndpointEvmOffer,
 } from '../src/registry.js'
+import { createStoreEnv } from './helpers/test-store.js'
 
 describe('registry validation', () => {
   it('normalizes decimal USDC prices to atomic units', () => {
@@ -245,8 +246,7 @@ function createEnv(endpoints: KVNamespace) {
     PIMP_DATA_KEY: btoa('12345678901234567890123456789012'),
     PIMP_DESTINATION_WALLET: getAddress('0x1111111111111111111111111111111111111111'),
     PIMP_SECRET: 'secret',
-    UPSTASH_REDIS_REST_TOKEN: 'token',
-    UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
+    STORE: createStoreEnv().STORE,
   } as Parameters<typeof getEndpoint>[0]
 }
 

@@ -9,7 +9,7 @@ import { resolveChallengeSecret } from '../src/mpp.js'
 import { usdcBaseAdapter } from '../src/payments/index.js'
 import { getEndpoint, parseRegisterEndpointInput, registerEndpoint } from '../src/registry.js'
 import type { Bindings } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -138,7 +138,7 @@ describe('wire compatibility baseline', () => {
   })
 
   it('/.well-known/payment exact JSON text, tempo off', async () => {
-    const response = await app.request('https://pimpp.test/.well-known/payment', {}, createRedisEnv())
+    const response = await app.request('https://pimpp.test/.well-known/payment', {}, createStoreEnv())
     assert.equal(
       await response.text(),
       '{"intent":"charge","method":"usdcbase","network":"base","token":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913","methods":[{"intent":"charge","method":"usdcbase","network":"base","chainId":8453,"token":"0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913"}]}',
@@ -149,7 +149,7 @@ describe('wire compatibility baseline', () => {
     const response = await app.request(
       'https://pimpp.test/.well-known/payment',
       {},
-      createRedisEnv({ TEMPO_ENABLED: 'true', TEMPO_NETWORK: 'testnet' }),
+      createStoreEnv({ TEMPO_ENABLED: 'true', TEMPO_NETWORK: 'testnet' }),
     )
     assert.equal(
       await response.text(),
@@ -176,7 +176,7 @@ describe('wire compatibility baseline', () => {
       const response = await app.request(
         'https://pimpp.test/.well-known/payment',
         {},
-        createRedisEnv({ ...overrides, X402_ENABLED: 'true' }),
+        createStoreEnv({ ...overrides, X402_ENABLED: 'true' }),
       )
       assert.equal(await response.text(), `${prefix}${usdcbase},${offer}]}`)
     }
@@ -255,10 +255,10 @@ async function seeded(
   envOverrides: Partial<Bindings>,
   options: { evm?: boolean; tempo?: boolean } = {},
 ) {
-  const redis = new FakeRedis()
+  const redis = new TestStore()
   const stored = new Map<string, string>()
   const env = {
-    ...createRedisEnv(envOverrides),
+    ...createStoreEnv(envOverrides),
     ENDPOINTS: {
       async get(key: string) {
         return stored.get(key) ?? null
@@ -291,7 +291,7 @@ async function seeded(
   return { env, id: registered.id, redis }
 }
 
-function unpaid(env: Bindings, _redis: FakeRedis) {
+function unpaid(env: Bindings, _redis: TestStore) {
   return app.request(`https://pimpp.test/p/${currentId}/search`, {}, env)
 }
 

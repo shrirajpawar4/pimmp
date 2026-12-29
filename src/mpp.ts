@@ -11,7 +11,7 @@ import type {
 import { getChallengeTtlSeconds } from './replay.js'
 import type { Bindings, MatchedRoute, PimpEndpoint } from './types.js'
 
-export { getTempoRedis } from './tempo-store.js'
+export { getTempoBackend } from './tempo-store.js'
 export type { PaymentHandlerDeps, PaymentRequestState } from './payments/types.js'
 
 export type PaymentResult =

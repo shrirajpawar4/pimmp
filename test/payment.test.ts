@@ -157,7 +157,7 @@ describe('validateAndConsumePayment', () => {
     const redis = mockRedis([
       { result: null },
       { result: JSON.stringify(createFreshChallenge(endpoint)) },
-      { result: 'OK' },
+      { result: true },
     ])
 
     const result = await validateAndConsumePayment({
@@ -170,7 +170,7 @@ describe('validateAndConsumePayment', () => {
     assert.deepEqual(result, { valid: true, txid: TX1 })
     assert.equal(verifyTransfer.mock.callCount(), 1)
     assert.deepEqual(redis.commands.at(-1), [
-      ['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS],
+      ['set', `spent:${TX1}`, 'pending:challenge-1', { nx: true, ex: DEFAULT_SPENT_TTL_SECONDS }],
     ])
   })
 
@@ -182,7 +182,7 @@ describe('validateAndConsumePayment', () => {
     const redis = mockRedis([
       { result: null },
       { result: JSON.stringify(createFreshChallenge(endpoint)) },
-      { result: null },
+      { result: false },
     ])
 
     const result = await validateAndConsumePayment({
@@ -195,7 +195,7 @@ describe('validateAndConsumePayment', () => {
     assert.deepEqual(result, { valid: false, error: 'transaction already spent' })
     assert.equal(verifyTransfer.mock.callCount(), 1)
     assert.deepEqual(redis.commands.at(-1), [
-      ['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS],
+      ['set', `spent:${TX1}`, 'pending:challenge-1', { nx: true, ex: DEFAULT_SPENT_TTL_SECONDS }],
     ])
   })
 
@@ -228,35 +228,35 @@ describe('validateAndConsumePayment', () => {
 })
 
 describe('claimTxid', () => {
-  it('uses Redis SET NX with the spent TTL and maps OK/null to booleans', async () => {
-    const redis = mockRedis([{ result: 'OK' }, { result: null }])
+  it('uses set-if-absent with the spent TTL and returns whether it claimed', async () => {
+    const redis = mockRedis([{ result: true }, { result: false }])
 
     assert.equal(await claimTxid(createEnv(), TX1, 'challenge-1'), true)
     assert.equal(await claimTxid(createEnv(), TX2), false)
     assert.deepEqual(redis.commands, [
-      [['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS]],
-      [['set', `spent:${TX2}`, 'pending:unknown', 'nx', 'ex', DEFAULT_SPENT_TTL_SECONDS]],
+      [['set', `spent:${TX1}`, 'pending:challenge-1', { nx: true, ex: DEFAULT_SPENT_TTL_SECONDS }]],
+      [['set', `spent:${TX2}`, 'pending:unknown', { nx: true, ex: DEFAULT_SPENT_TTL_SECONDS }]],
     ])
   })
 
-  it('uses the configured spent TTL for Redis claims', async () => {
-    const redis = mockRedis([{ result: 'OK' }])
+  it('uses the configured spent TTL for claims', async () => {
+    const redis = mockRedis([{ result: true }])
 
     assert.equal(
       await claimTxid(createEnv({ PIMP_SPENT_TTL_SECONDS: '9999999' }), TX1, 'challenge-1'),
       true,
     )
     assert.deepEqual(redis.commands, [
-      [['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', 9999999]],
+      [['set', `spent:${TX1}`, 'pending:challenge-1', { nx: true, ex: 9999999 }]],
     ])
   })
 
   it('never uses a spent TTL below the challenge TTL plus one hour', async () => {
-    const redis = mockRedis([{ result: 'OK' }])
+    const redis = mockRedis([{ result: true }])
 
     await claimTxid(createEnv({ PIMP_SPENT_TTL_SECONDS: '42' }), TX1, 'challenge-1')
     assert.deepEqual(redis.commands, [
-      [['set', `spent:${TX1}`, 'pending:challenge-1', 'nx', 'ex', 300 + 3600]],
+      [['set', `spent:${TX1}`, 'pending:challenge-1', { nx: true, ex: 300 + 3600 }]],
     ])
   })
 
@@ -266,9 +266,9 @@ describe('claimTxid', () => {
 })
 
 describe('storeChallenge', () => {
-  it('uses the configured challenge TTL for Redis challenge writes', async () => {
+  it('uses the configured challenge TTL for challenge writes', async () => {
     const endpoint = createEndpoint()
-    const redis = mockRedis([{ result: 'OK' }])
+    const redis = mockRedis([{ result: true }])
 
     await storeChallenge(
       createEnv({ PIMP_CHALLENGE_TTL_SECONDS: '123' }),
@@ -279,7 +279,7 @@ describe('storeChallenge', () => {
     assert.equal(redis.commands.length, 1)
     assert.equal(redis.commands[0][0][0], 'set')
     assert.equal(redis.commands[0][0][1], 'challenge:challenge-1')
-    assert.deepEqual(redis.commands[0][0].slice(-2), ['ex', 123 + CHALLENGE_STORE_MARGIN_SECONDS])
+    assert.deepEqual(redis.commands[0][0].at(-1), { ex: 123 + CHALLENGE_STORE_MARGIN_SECONDS })
   })
 })
 
@@ -334,26 +334,29 @@ function createEnv(overrides: Partial<Bindings> = {}): Bindings {
     PIMP_DATA_KEY: 'data-key',
     PIMP_DESTINATION_WALLET: getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00'),
     PIMP_SECRET: 'secret',
-    UPSTASH_REDIS_REST_TOKEN: 'token',
-    UPSTASH_REDIS_REST_URL: 'https://redis.example.com',
+    STORE: mockStore,
     ...overrides,
   }
 }
 
+let answerStoreCall: (commands: unknown[][]) => unknown[] = () => {
+  throw new Error('unexpected store call')
+}
+
+const mockStore = {
+  idFromName: (name: string) => name,
+  get: () => ({ exec: async (commands: unknown[][]) => answerStoreCall(commands) }),
+} as unknown as DurableObjectNamespace
+
+/** Answers each store call with the next queued result and records its batch. */
 function mockRedis(results: Array<{ result: unknown }>) {
   const commands: unknown[][][] = []
 
-  globalThis.fetch = async (_input, init) => {
-    assert.ok(init)
-    const body = String(init.body)
-    commands.push(JSON.parse(body) as unknown[][])
+  answerStoreCall = (batch) => {
+    commands.push(structuredClone(batch))
     const result = results.shift()
-    assert.ok(result, `unexpected Redis call: ${body}`)
-    return new Response(JSON.stringify([result]), {
-      headers: {
-        'content-type': 'application/json',
-      },
-    })
+    assert.ok(result, `unexpected store call: ${JSON.stringify(batch)}`)
+    return [result.result]
   }
 
   return { commands }

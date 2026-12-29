@@ -10,7 +10,7 @@ import { createSiweMessage, generateSiweNonce } from 'viem/siwe'
 import { z } from 'zod'
 
 import { logWarn } from '../log.js'
-import { getRawRedis } from '../replay.js'
+import { type Command, execute, executeOne } from '../store.js'
 import type { Bindings } from '../types.js'
 import {
   ConsoleError,
@@ -67,7 +67,11 @@ export function registerAuthRoutes(app: Hono<ConsoleEnv>) {
       version: '1',
     })
     await guard(() =>
-      getRawRedis(c.env).set(nonceKey(nonce), JSON.stringify({ address, message }), { ex: NONCE_TTL_SECONDS }),
+      execute(
+        c.env,
+        [['set', nonceKey(nonce), JSON.stringify({ address, message }), { ex: NONCE_TTL_SECONDS }]],
+        { unpaid: true },
+      ),
     )
     return c.json({ nonce, message, expiresAt })
   })
@@ -82,7 +86,9 @@ export function registerAuthRoutes(app: Hono<ConsoleEnv>) {
       }),
     )
     // Consumed before verification: each nonce gets exactly one attempt.
-    const stored = await guard(() => getRawRedis(c.env).getdel<string>(nonceKey(body.nonce)))
+    const stored = await guard(() =>
+      executeOne<string | null>(c.env, ['getdel', nonceKey(body.nonce)]),
+    )
     if (stored === null) {
       throw new ConsoleError(401, 'nonce_invalid', 'That sign-in request has expired. Start again.')
     }
@@ -106,16 +112,18 @@ export function registerAuthRoutes(app: Hono<ConsoleEnv>) {
     const previous = readCookie(c)
     const value = `${address.slice(2).toLowerCase()}.${randomToken()}`
     const session = await guard(async () => {
-      const redis = getRawRedis(c.env)
       const createdAt = Date.now()
       const record: SessionRecord = {
         address,
         createdAt,
         expiresAt: createdAt + SESSION_TTL_SECONDS * 1000,
-        epoch: Number((await redis.get<string>(epochKey(address))) ?? 0),
+        epoch: Number((await executeOne<string | null>(c.env, ['get', epochKey(address)])) ?? 0),
       }
-      await redis.set(await sessionKey(value), JSON.stringify(record), { ex: SESSION_TTL_SECONDS })
-      if (previous) await redis.del(await sessionKey(previous))
+      const commands: Command[] = [
+        ['set', await sessionKey(value), JSON.stringify(record), { ex: SESSION_TTL_SECONDS }],
+      ]
+      if (previous) commands.push(['del', await sessionKey(previous)])
+      await execute(c.env, commands)
       return record
     })
     setCookie(c, COOKIE, value, { ...cookieOptions, maxAge: SESSION_TTL_SECONDS })
@@ -128,9 +136,9 @@ export function registerAuthRoutes(app: Hono<ConsoleEnv>) {
     const { everywhere } = await readBody(c, z.strictObject({ everywhere: z.boolean().optional() }))
     const value = readCookie(c)!
     await guard(async () => {
-      const redis = getRawRedis(c.env)
-      if (everywhere) await redis.incr(epochKey(address))
-      await redis.del(await sessionKey(value))
+      const commands: Command[] = everywhere ? [['incr', epochKey(address)]] : []
+      commands.push(['del', await sessionKey(value)])
+      await execute(c.env, commands)
     })
     deleteCookie(c, COOKIE, cookieOptions)
     return c.json({ address: null })
@@ -156,9 +164,12 @@ async function readSession(c: ConsoleContext) {
   const value = readCookie(c)
   if (!value) return null
   const prefix = `0x${value.slice(0, 40)}`
-  const [raw, epoch] = await guard(async () =>
-    getRawRedis(c.env).mget<[string | null, string | null]>(await sessionKey(value), epochKey(prefix)),
-  )
+  const [raw, epoch] = (await guard(async () =>
+    execute(c.env, [
+      ['get', await sessionKey(value)],
+      ['get', epochKey(prefix)],
+    ]),
+  )) as [string | null, string | null]
   if (raw === null) return null
   const session = JSON.parse(raw) as SessionRecord
   if (

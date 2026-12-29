@@ -5,7 +5,7 @@ import { createDefaultUsdcBasePayment } from '../../src/payments/usdc-base.js'
 import { createWalletOwner, toLegacyPaymentMirror } from '../../src/registry.js'
 import type { Bindings, EndpointPaymentEntry, ManagedRecord } from '../../src/types.js'
 import { FakeKv } from './fake-kv.js'
-import { FakeRedis, createRedisEnv, installFetch } from './fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './test-store.js'
 
 export const OWNER = getAddress('0x742d35cc6634c0532925a3b844bc9e7595f8fe00')
 
@@ -33,9 +33,9 @@ export function managedContext(
   overrides: Partial<Bindings> = {},
   upstream: (request: Request) => Promise<Response> | Response = () => new Response('ok'),
 ) {
-  const redis = new FakeRedis()
+  const redis = new TestStore()
   const kv = new FakeKv()
-  const env = createRedisEnv({ ENDPOINTS: kv.namespace, ...overrides })
+  const env = createStoreEnv({ ENDPOINTS: kv.namespace, ...overrides })
   const { upstreamCalls } = installFetch(redis, upstream)
   return { redis, kv, env, upstreamCalls }
 }

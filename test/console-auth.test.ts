@@ -367,7 +367,7 @@ describe('sessions', () => {
     assert.equal((await session(t, `${name}=${other}.${value!.split('.')[1]}`)).address, null)
   })
 
-  it('answers 503, never signed in, when Redis fails', async () => {
+  it('answers 503, never signed in, when the store fails', async () => {
     const t = consoleContext()
     const { cookie } = await t.signIn()
     t.redis.fail = () => true

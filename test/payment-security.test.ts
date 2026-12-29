@@ -8,7 +8,7 @@ import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { createWalletOwner } from '../src/registry.js'
 import { finalizeTxid, releaseTxid } from '../src/replay.js'
 import type { ChallengeState, PimpEndpoint } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const LOWER = `0x${'ab'.repeat(32)}`
@@ -205,14 +205,14 @@ describe('challenge binding', () => {
 })
 
 function setup() {
-  return { endpoint: createEndpoint(), env: createRedisEnv(), redis: new FakeRedis() }
+  return { endpoint: createEndpoint(), env: createStoreEnv(), redis: new TestStore() }
 }
 
 function mockVerify() {
   return mock.method(usdcBaseAdapter, 'verifyTransfer', async () => ({ valid: true }))
 }
 
-function seedChallenge(redis: FakeRedis, endpoint: PimpEndpoint, id: string) {
+function seedChallenge(redis: TestStore, endpoint: PimpEndpoint, id: string) {
   const state = createChallenge(endpoint, { expiresAt: Date.now() + 60_000, issuedAt: Date.now() })
   redis.store.set(`challenge:${id}`, { value: JSON.stringify(state) })
 }

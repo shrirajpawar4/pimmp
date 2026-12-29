@@ -1,5 +1,5 @@
 /**
- * Console-managed endpoints. Redis holds the authoritative record and KV holds a copy; unmanaged
+ * Console-managed endpoints. the store holds the authoritative record and KV holds a copy; unmanaged
  * endpoints keep using KV alone.
  */
 import { logError, logWarn } from './log.js'
@@ -9,7 +9,8 @@ import {
   normalizeStoredPayments,
   resolveStoredOwner,
 } from './registry.js'
-import { CHALLENGE_STORE_MARGIN_SECONDS, getChallengeTtlSeconds, getRawRedis } from './replay.js'
+import { CHALLENGE_STORE_MARGIN_SECONDS, getChallengeTtlSeconds } from './replay.js'
+import { execute, executeOne } from './store.js'
 import type {
   Bindings,
   ManagedRecord,
@@ -25,24 +26,6 @@ export const MAX_PREVIOUS_PRICINGS = 5
 const DRAIN_MARGIN_SECONDS = 30
 /** KV allows one write per second to a key. */
 const KV_RETRY_DELAY_MS = 1_100
-
-export const SAVE_SCRIPT = `local cur = redis.call('GET', KEYS[1])
-if (cur or '') ~= ARGV[1] then return 0 end
-if tonumber(ARGV[5]) > 0 and redis.call('ZCARD', KEYS[2]) >= tonumber(ARGV[5]) then return -1 end
-redis.call('SET', KEYS[1], ARGV[2])
-redis.call('ZADD', KEYS[2], 'NX', ARGV[3], ARGV[4])
-return 1`
-
-export const DELETE_SCRIPT = `if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[3])
-redis.call('SET', KEYS[1], ARGV[2])
-return 1`
-
-export const MOVE_SCRIPT = `if ARGV[4] == '1' and redis.call('LLEN', KEYS[2]) >= tonumber(ARGV[3]) then return -1 end
-if redis.call('LREM', KEYS[1], 1, ARGV[1]) == 0 then return 0 end
-redis.call('LPUSH', KEYS[2], ARGV[2])
-redis.call('LTRIM', KEYS[2], 0, tonumber(ARGV[3]) - 1)
-return 1`
 
 export function endpointDocKey(id: string) {
   return `pimpp:endpoint:${id}`
@@ -67,25 +50,23 @@ export type ResolvedEndpoint =
   | ({ status: 'active' | 'paused' } & EndpointView)
   | { status: 'deleted'; drain: EndpointView | null }
 
-/** Redis could not say what state an endpoint is in. */
+/** The store could not say what state an endpoint is in. */
 export class EndpointStoreError extends Error {}
 
 export async function resolveEndpoint(env: Bindings, id: string): Promise<ResolvedEndpoint | null> {
-  const [document, copy] = await Promise.allSettled([
-    readDocument(env, id),
+  const [stored, copy] = await Promise.allSettled([
+    execute(env, [
+      ['get', endpointDocKey(id)],
+      ['get', endpointDrainKey(id)],
+    ]),
     Promise.resolve().then(() => env.ENDPOINTS.get(id)),
   ])
-  if (document.status === 'rejected') throw storeError(document.reason)
+  if (stored.status === 'rejected') throw storeError(stored.reason)
+  const [document, drain] = stored.value as [string | null, string | null]
 
-  if (document.value !== null) {
-    const record = JSON.parse(document.value) as ManagedRecord | Tombstone
+  if (document !== null) {
+    const record = JSON.parse(document) as ManagedRecord | Tombstone
     if (record.status !== 'deleted') return toResolved(env, record)
-    let drain: string | null
-    try {
-      drain = await getRawRedis(env).get<string>(endpointDrainKey(id))
-    } catch (error) {
-      throw storeError(error)
-    }
     if (drain === null) return { status: 'deleted', drain: null }
     const last = JSON.parse(drain) as ManagedRecord
     return {
@@ -101,7 +82,7 @@ export async function resolveEndpoint(env: Bindings, id: string): Promise<Resolv
   return copy.value ? toResolved(env, JSON.parse(copy.value) as RawStoredEndpoint) : null
 }
 
-/** KV only. For callers that may answer from the copy when Redis is down. */
+/** KV only. For callers that may answer from the copy when the store is down. */
 export async function resolveKvEndpoint(env: Bindings, id: string): Promise<ResolvedEndpoint | null> {
   const raw = await env.ENDPOINTS.get(id)
   return raw ? toResolved(env, JSON.parse(raw) as RawStoredEndpoint) : null
@@ -117,7 +98,7 @@ async function toResolved(env: Bindings, record: RawStoredEndpoint): Promise<Res
 }
 
 export function readDocument(env: Bindings, id: string) {
-  return getRawRedis(env).get<string>(endpointDocKey(id))
+  return executeOne<string | null>(env, ['get', endpointDocKey(id)])
 }
 
 async function runSave(
@@ -126,17 +107,21 @@ async function runSave(
   expectedRaw: string,
   maxEndpoints: number,
 ) {
-  const result = await getRawRedis(env).eval<string[], number>(
-    SAVE_SCRIPT,
-    [endpointDocKey(record.id), ownerIndexKey(record.owner.address)],
-    [expectedRaw, JSON.stringify(record), String(record.managedAt), record.id, String(maxEndpoints)],
-  )
-  return Number(result)
+  return executeOne<number>(env, [
+    'save',
+    endpointDocKey(record.id),
+    ownerIndexKey(record.owner.address),
+    expectedRaw,
+    JSON.stringify(record),
+    record.managedAt,
+    record.id,
+    maxEndpoints,
+  ])
 }
 
 export type CreateResult = 'ok' | 'limit' | 'conflict'
 
-/** KV first, then Redis: the id is random and unpublished, so a failed save leaves nothing usable. */
+/** KV first, then the store: the id is random and unpublished, so a failed save leaves nothing usable. */
 export async function createManaged(env: Bindings, record: ManagedRecord): Promise<CreateResult> {
   await env.ENDPOINTS.put(record.id, JSON.stringify(record))
   const discard = async () => {
@@ -162,7 +147,7 @@ export async function createManaged(env: Bindings, record: ManagedRecord): Promi
 export async function saveManaged(env: Bindings, expectedRaw: string, next: ManagedRecord) {
   if ((await runSave(env, next, expectedRaw, 0)) !== 1) return false
   if (!(await withKvRetry(() => env.ENDPOINTS.put(next.id, JSON.stringify(next))))) {
-    // The proxy reads Redis; the next write repairs the copy.
+    // The proxy reads the store; the next write repairs the copy.
     logError('MIRROR', `copy not written id=${next.id} rev=${next.rev}`)
   }
   return true
@@ -206,7 +191,7 @@ export async function claimManaged(env: Bindings, id: string, address: string): 
       id,
       owner: stored.owner ?? createWalletOwner({ chainId: owner.chainId, recipient: owner.address }),
       name: new URL(stored.originUrl).host,
-      // A pause recorded in the copy survives the loss of the Redis document.
+      // A pause recorded in the copy survives the loss of the stored document.
       status: stored.status === 'paused' ? 'paused' : 'active',
       rev: 1,
       managedAt: Date.now(),
@@ -239,12 +224,15 @@ export async function deleteManaged(
     rev: record.rev + 1,
     callCount: record.callCount,
   }
-  const result = await getRawRedis(env).eval<string[], number>(
-    DELETE_SCRIPT,
-    [endpointDocKey(record.id), endpointDrainKey(record.id)],
-    [expectedRaw, JSON.stringify(tombstone), String(getDrainSeconds(env))],
-  )
-  if (Number(result) !== 1) return 'conflict'
+  const result = await executeOne<number>(env, [
+    'delete',
+    endpointDocKey(record.id),
+    endpointDrainKey(record.id),
+    expectedRaw,
+    JSON.stringify(tombstone),
+    getDrainSeconds(env),
+  ])
+  if (result !== 1) return 'conflict'
   return (await removeCopy(env, record.id)) ? 'ok' : 'cleanup_pending'
 }
 

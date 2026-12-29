@@ -11,7 +11,7 @@ import { createDefaultUsdcBasePayment } from '../src/payments/usdc-base.js'
 import { handleProxyRequest } from '../src/proxy.js'
 import { createWalletOwner } from '../src/registry.js'
 import type { PimpEndpoint } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -378,8 +378,8 @@ type Setup = ReturnType<typeof setup>
 function setup(
   options: { outcome?: SettlementOutcome; upstream?: () => Response } = {},
 ) {
-  const redis = new FakeRedis()
-  const env = createRedisEnv({ X402_ENABLED: 'true', X402_NETWORK: 'testnet' })
+  const redis = new TestStore()
+  const env = createStoreEnv({ X402_ENABLED: 'true', X402_NETWORK: 'testnet' })
   const settleCalls: Array<{ requirements: Record<string, any> }> = []
   const client: X402SettleClient = {
     async settle(_payload, requirements) {

@@ -1,7 +1,6 @@
-import { Redis } from '@upstash/redis/cloudflare'
-
 import { parseOptionalPositiveInteger } from './config.js'
 import { logWarn } from './log.js'
+import { type Command, execute, executeOne } from './store.js'
 import type {
   Bindings,
   ChallengeState,
@@ -15,33 +14,42 @@ export const DEFAULT_SPENT_TTL_SECONDS = 60 * 60 * 24 * 30
 export const SPENT_TTL_MARGIN_SECONDS = 3600
 export const CONSUMED_MARKER = 'consumed'
 
-export function getRedis(env: Bindings) {
-  return new Redis({
-    token: env.UPSTASH_REDIS_REST_TOKEN,
-    url: env.UPSTASH_REDIS_REST_URL,
-  })
-}
-
-/** Returns stored strings untouched: console documents are compared and removed byte for byte. */
-export function getRawRedis(env: Bindings) {
-  return new Redis({
-    token: env.UPSTASH_REDIS_REST_TOKEN,
-    url: env.UPSTASH_REDIS_REST_URL,
-    automaticDeserialization: false,
-  })
-}
-
 /** Stored state outlives the mppx challenge expiry (issued just before the write) by this much. */
 export const CHALLENGE_STORE_MARGIN_SECONDS = 30
 
 export async function storeChallenge(env: Bindings, challengeId: string, state: ChallengeState) {
-  await getRedis(env).set(`challenge:${challengeId}`, state, {
-    ex: getChallengeTtlSeconds(env) + CHALLENGE_STORE_MARGIN_SECONDS,
-  })
+  await execute(env, [challengeCommand(env, challengeId, state)], { unpaid: true })
+}
+
+function challengeCommand(env: Bindings, challengeId: string, state: ChallengeState): Command {
+  return [
+    'set',
+    `challenge:${challengeId}`,
+    JSON.stringify(state),
+    { ex: getChallengeTtlSeconds(env) + CHALLENGE_STORE_MARGIN_SECONDS },
+  ]
+}
+
+/** Counts one unpaid request and stores its quotes in one call. A refused request stores nothing. */
+export async function issueChallenges(
+  env: Bindings,
+  scope: string,
+  limitPerMinute: number,
+  entries: { id: string; state: ChallengeState }[],
+  now = Date.now(),
+) {
+  const { command, retryAfter } = rateLimitWindow(scope, limitPerMinute, now)
+  const [allowed] = await execute(
+    env,
+    [command, ...entries.map((entry) => challengeCommand(env, entry.id, entry.state))],
+    { unpaid: true },
+  )
+  return { allowed: allowed === true, retryAfter }
 }
 
 export async function getChallenge(env: Bindings, challengeId: string) {
-  return getRedis(env).get<ChallengeState | LegacyChallengeState>(`challenge:${challengeId}`)
+  const raw = await executeOne<string | null>(env, ['get', `challenge:${challengeId}`])
+  return raw === null ? null : (JSON.parse(raw) as ChallengeState | LegacyChallengeState)
 }
 
 export function pendingMarker(challengeId: string) {
@@ -53,54 +61,47 @@ export function pendingMarker(challengeId: string) {
  * either finalized to `consumed` or released when the upstream delivery fails.
  */
 export async function claimTxid(env: Bindings, txid: string, challengeId = 'unknown') {
-  const result = await getRedis(env).set(`spent:${txid}`, pendingMarker(challengeId), {
-    nx: true,
-    ex: getSpentTtlSeconds(env),
-  })
-  return result === 'OK'
+  return executeOne<boolean>(env, [
+    'set',
+    `spent:${txid}`,
+    pendingMarker(challengeId),
+    { nx: true, ex: getSpentTtlSeconds(env) },
+  ])
 }
 
 export async function finalizeTxid(env: Bindings, txid: string) {
-  const result = await getRedis(env).set(`spent:${txid}`, CONSUMED_MARKER, {
-    xx: true,
-    ex: getSpentTtlSeconds(env),
-  })
-  return result === 'OK'
+  return executeOne<boolean>(env, [
+    'set',
+    `spent:${txid}`,
+    CONSUMED_MARKER,
+    { xx: true, ex: getSpentTtlSeconds(env) },
+  ])
 }
-
-export const RELEASE_SCRIPT =
-  "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) else return 0 end"
 
 /** Deletes the spent marker only while it still holds this challenge's pending value. */
 export async function releaseTxid(env: Bindings, txid: string, challengeId: string) {
-  const deleted = await getRedis(env).eval<[string], number>(
-    RELEASE_SCRIPT,
-    [`spent:${txid}`],
-    [pendingMarker(challengeId)],
-  )
-  return Number(deleted) === 1
+  return executeOne<boolean>(env, ['cas', `spent:${txid}`, pendingMarker(challengeId), null])
 }
 
 export async function isSpent(env: Bindings, rawTxid: string) {
   // Fast-fail optimization only. The atomic claim is the replay security boundary.
-  const redis = getRedis(env)
   const txid = rawTxid.toLowerCase()
-  if ((await redis.get(`spent:${txid}`)) !== null) return true
+  if ((await executeOne(env, ['get', `spent:${txid}`])) !== null) return true
   // Compat: markers written before txid canonicalization used the raw string as key.
-  if (rawTxid !== txid && (await redis.get(`spent:${rawTxid}`)) !== null) return true
+  if (rawTxid !== txid && (await executeOne(env, ['get', `spent:${rawTxid}`])) !== null) return true
   return false
 }
 
 export async function incrementPaidCalls(env: Bindings, endpointId: string) {
-  await getRedis(env).incr(`calls:${endpointId}`)
+  await execute(env, [['incr', `calls:${endpointId}`]])
 }
 
 export async function incrementReleasedCalls(env: Bindings, endpointId: string) {
-  await getRedis(env).incr(`calls_released:${endpointId}`)
+  await execute(env, [['incr', `calls_released:${endpointId}`]])
 }
 
 export async function incrementRefundOwedCalls(env: Bindings, endpointId: string) {
-  await getRedis(env).incr(`calls_refund_owed:${endpointId}`)
+  await execute(env, [['incr', `calls_refund_owed:${endpointId}`]])
 }
 
 export const MAX_PAYMENT_RECORDS = 500
@@ -118,15 +119,14 @@ export function earningsKey(endpointId: string) {
  * ledger: a Worker that dies mid-request can miss one.
  */
 export async function recordPayment(env: Bindings, endpointId: string, record: PaymentRecord) {
-  const transaction = getRedis(env).multi()
-  transaction.lpush(paymentListKey(endpointId), JSON.stringify(record))
-  transaction.ltrim(paymentListKey(endpointId), 0, MAX_PAYMENT_RECORDS - 1)
+  const commands: Command[] = [
+    ['push', paymentListKey(endpointId), JSON.stringify(record), MAX_PAYMENT_RECORDS, true],
+  ]
   if (record.outcome === 'delivered') {
-    const key = earningsKey(endpointId)
-    transaction.hincrby(key, `${record.chainId}:${record.currency.toLowerCase()}`, Number(record.amountAtomic))
-    transaction.hsetnx(key, 'since', Date.now())
+    const field = `${record.chainId}:${record.currency.toLowerCase()}`
+    commands.push(['earn', earningsKey(endpointId), field, record.amountAtomic, Date.now()])
   }
-  await transaction.exec()
+  await execute(env, commands)
 }
 
 export const MAX_REFUND_RECORDS = 1000
@@ -152,10 +152,7 @@ export function refundListKey(endpointId: string) {
 
 /** Newest-first list of settled (Tempo, x402) payments whose delivery failed. Capped, no TTL. */
 export async function recordRefundOwed(env: Bindings, endpointId: string, record: RefundOwedRecord) {
-  const key = refundListKey(endpointId)
-  const redis = getRedis(env)
-  await redis.lpush(key, JSON.stringify(record))
-  await redis.ltrim(key, 0, MAX_REFUND_RECORDS - 1)
+  await execute(env, [['push', refundListKey(endpointId), JSON.stringify(record), MAX_REFUND_RECORDS]])
 }
 
 export const MAX_UNKNOWN_SETTLEMENT_RECORDS = 1000
@@ -186,38 +183,39 @@ export async function recordUnknownSettlement(
   endpointId: string,
   record: UnknownSettlementRecord,
 ) {
-  const key = unknownSettlementListKey(endpointId)
-  const redis = getRedis(env)
-  await redis.lpush(key, JSON.stringify(record))
-  await redis.ltrim(key, 0, MAX_UNKNOWN_SETTLEMENT_RECORDS - 1)
+  await execute(env, [
+    ['push', unknownSettlementListKey(endpointId), JSON.stringify(record), MAX_UNKNOWN_SETTLEMENT_RECORDS],
+  ])
 }
 
 export async function getCallCounts(env: Bindings, endpointId: string) {
-  const redis = getRedis(env)
-  const [paid, released] = await Promise.all([
-    redis.get<number | string>(`calls:${endpointId}`),
-    redis.get<number | string>(`calls_released:${endpointId}`),
+  const [paid, released] = await execute(env, [
+    ['get', `calls:${endpointId}`],
+    ['get', `calls_released:${endpointId}`],
   ])
   return { paid: Number(paid ?? 0), released: Number(released ?? 0) }
 }
 
-/** Fixed-window per-minute limiter. Throws if Redis is unreachable; callers choose fail-open/closed. */
+/** Signed-in sellers keep these after the daily reserve is reached, so a flood cannot stop a pause. */
+const SELLER_SCOPES = /^console-(read|write|create|check):/
+
+function rateLimitWindow(scope: string, limitPerMinute: number, now: number) {
+  const windowSeconds = 60
+  const window = Math.floor(now / 1000 / windowSeconds)
+  const command: Command = ['limit', `rl:${scope}:${window}`, limitPerMinute, windowSeconds * 2]
+  return { command, retryAfter: windowSeconds - (Math.floor(now / 1000) % windowSeconds) }
+}
+
+/** Fixed-window per-minute limiter. Throws if the store is unavailable; callers choose fail-open/closed. */
 export async function checkRateLimit(
   env: Bindings,
   scope: string,
   limitPerMinute: number,
   now = Date.now(),
 ) {
-  const windowSeconds = 60
-  const window = Math.floor(now / 1000 / windowSeconds)
-  const key = `rl:${scope}:${window}`
-  const redis = getRedis(env)
-  const count = await redis.incr(key)
-  if (count === 1) {
-    await redis.expire(key, windowSeconds * 2)
-  }
-  const retryAfter = windowSeconds - (Math.floor(now / 1000) % windowSeconds)
-  return { allowed: count <= limitPerMinute, retryAfter }
+  const { command, retryAfter } = rateLimitWindow(scope, limitPerMinute, now)
+  const allowed = await executeOne<boolean>(env, command, { unpaid: !SELLER_SCOPES.test(scope) })
+  return { allowed, retryAfter }
 }
 
 export function getChallengeTtlSeconds(env: Pick<Bindings, 'PIMP_CHALLENGE_TTL_SECONDS'>) {

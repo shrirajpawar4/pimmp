@@ -13,7 +13,7 @@ import {
 } from '../src/proxy.js'
 import { createWalletOwner } from '../src/registry.js'
 import type { Bindings, PimpEndpoint } from '../src/types.js'
-import { FakeRedis, createRedisEnv, installFetch } from './helpers/fake-redis.js'
+import { TestStore, createStoreEnv, installFetch } from './helpers/test-store.js'
 
 const originalFetch = globalThis.fetch
 const originalLog = console.log
@@ -172,7 +172,7 @@ describe('paid proxy delivery semantics', () => {
     assert.deepEqual(await response.json(), { error: 'payment service temporarily unavailable' })
   })
 
-  it('fails closed without contacting the upstream when Redis fails during verification', async () => {
+  it('fails closed without contacting the upstream when the store fails during verification', async () => {
     const { redis, env, endpoint } = setup()
     const { upstreamCalls } = installFetch(redis, () => new Response('ok'))
     mockVerify()
@@ -368,8 +368,8 @@ describe('header filtering', () => {
 })
 
 function setup(envOverrides: Partial<Bindings> = {}) {
-  const redis = new FakeRedis()
-  const env = createRedisEnv(envOverrides)
+  const redis = new TestStore()
+  const env = createStoreEnv(envOverrides)
   const endpoint = createEndpoint()
   return { endpoint, env, redis }
 }
