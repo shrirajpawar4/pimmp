@@ -155,7 +155,7 @@ export function registerEndpointRoutes(app: Hono<ConsoleEnv>) {
   app.post('/endpoints/move/challenge', async (c) => {
     const session = await signedIn(c, 'console-create', CREATE_PER_MINUTE)
     if (session.method === 'wallet') {
-      throw new ConsoleError(403, 'account_required', 'Sign in with Google or GitHub to move an endpoint.')
+      throw new ConsoleError(403, 'account_required', 'Sign in with email, Google or GitHub to move an endpoint.')
     }
     const body = await readBody(c, z.strictObject({ endpoint: z.string().max(2048), address: z.string().max(256) }))
     const id = parseClaimTarget(body.endpoint, c.get('config'))
@@ -394,6 +394,7 @@ async function buildRecord(
   const methods = parseMethods(body.methods, env)
   const payout = await newPayout(env, session, body)
   const payments = buildPayments(env, payout, methods, [])
+  refuseTempoToCreatedWallet(env, session, payments)
   const now = Date.now()
   return {
     callCount: 0,
@@ -512,10 +513,11 @@ async function applyEdit(
   }
   next = changed
   if (payments) next.payment = toLegacyPaymentMirror(normalizeStoredPayments(next))
+  refuseTempoToCreatedWallet(env, session, normalizeStoredPayments(next))
 
   if (payout) {
     // Last, so that no request with another fault reaches the RPC.
-    const known = payout === session.address || payout.toLowerCase() === current?.toLowerCase()
+    const known = isOwnWallet(session, payout) || payout.toLowerCase() === current?.toLowerCase()
     if (!known && !body.confirmPayout) await checkPayout(env, payout)
     next.payoutChangedAt = now
   }
@@ -619,14 +621,35 @@ function parseMethods(methods: WireMethodId[], env: Bindings) {
   return ids
 }
 
-/** The payout address of a new endpoint. A wallet session pays itself unless it says otherwise. */
+/** The wallet signed in with, or the one Privy made for this account. */
+function isOwnWallet(session: SessionInfo, address: string) {
+  return address === session.address || address === session.wallet
+}
+
+/** The created wallet's money can only be moved on Base, so none may arrive on Tempo. */
+function refuseTempoToCreatedWallet(env: Bindings, session: SessionInfo, payments: EndpointPaymentEntry[]) {
+  const wallet = session.wallet?.toLowerCase()
+  if (!wallet || !getPaymentAdapter('tempo').isEnabled(env)) return
+  const paysWallet = (method: EndpointPaymentEntry['method']) =>
+    payments.some((entry) => entry.method === method && entry.recipient.toLowerCase() === wallet)
+  const offersTempo = payments.some((entry) => entry.method === 'tempo')
+  if (offersTempo && (paysWallet('tempo') || paysWallet('usdcbase'))) {
+    throw invalidRequest(
+      'The wallet we made for you takes USDC on Base only. Turn off OUSD on Tempo, or use your own address.',
+      'methods',
+    )
+  }
+}
+
+/** The payout address of a new endpoint. Without one, the session's own or created wallet is paid. */
 async function newPayout(env: Bindings, session: SessionInfo, body: z.infer<typeof createSchema>) {
   if (body.payout === undefined) {
-    if (session.address) return session.address
+    const own = (session.address ?? session.wallet) as `0x${string}` | null
+    if (own) return own
     throw invalidRequest('Enter the address that should be paid.', 'payout')
   }
   const payout = parsePayout(body.payout)
-  if (payout !== session.address && !body.confirmPayout) await checkPayout(env, payout)
+  if (!isOwnWallet(session, payout) && !body.confirmPayout) await checkPayout(env, payout)
   return payout
 }
 

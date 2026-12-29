@@ -13,7 +13,8 @@ Do not open public issues for security problems. Include reproduction steps and 
 - Provider revenue (payments must be verified, unique and bound to the request).
 - Console sessions, and with them control of a seller's endpoints (the optional console API).
 - Payout addresses: where a seller's revenue goes.
-- The link between a Google or GitHub user id and a console account.
+- The link between a Privy user id and a console account.
+- Money in a wallet that Privy created for a seller.
 
 ## Attackers considered
 
@@ -55,13 +56,14 @@ Off unless `PIMP_CONSOLE_ORIGIN` and `PIMP_PUBLIC_ORIGIN` are both set.
 
 - The sign-in domain and URI come from configuration, never from the request. The server builds and stores the message; nonces are single use, consumed before verification, and expire in 5 minutes.
 - Session tokens are random, stored as SHA-256, revocable and expire after 12 hours. The cookie is `__Host-`, `HttpOnly`, `Secure`, `SameSite=Strict`.
-- Every request, GET included, needs the exact UI `Origin`; `null` and a missing origin are refused. Writes also need a JSON content type. CORS allows that one origin, on `/console/api` only, and never reflects or uses `*`. The only exception is a `GET` of a configured provider's callback path, which is a navigation and gets no CORS headers.
-- Google and GitHub sign-in use the authorization code flow with PKCE. The state is in a `__Host-`, `HttpOnly`, `SameSite=Lax` cookie signed with a key derived from `PIMP_SECRET`, expires in 10 minutes and works once. A return without that cookie does nothing and stores nothing. Redirect URIs come from configuration, one path per provider, and the callback only ever redirects to the console with a word from a fixed list.
-- Google ID tokens are checked for signature (RS256, Google's keys), issuer, audience, authorized party, expiry, issue time and nonce. Provider calls follow no redirects, time out after 10 s and read at most 64 KiB. Codes, tokens, provider ids and account ids are never logged.
-- Each sign-in method is its own account; nothing is linked by email. A sign-in always creates a new session token and ends the previous one.
+- Every request, GET included, needs the exact UI `Origin`; `null` and a missing origin are refused. Writes also need a JSON content type. CORS allows that one origin, on `/console/api` only, and never reflects or uses `*`.
+- Email, Google and GitHub sign-in go through Privy. The browser sends Privy's access and identity token once; both are verified with Privy's public keys (fetched per sign-in, ES256 only), and no Privy app secret is held. Checked on both: signature, `iss`, `aud` equal to the app id (arrays refused), `sub`, expiry, issue time within 5 minutes, and that both name the same user. The access token must have a session id and no `linked_accounts`, the identity token a `linked_accounts` list, so neither can stand in for the other. The key fetch follows no redirects, times out after 10 s and reads at most 64 KiB. Tokens, user ids, session ids, emails and account ids are never logged.
+- A Privy session id is accepted once (stored hashed for 31 days, longer than a Privy refresh token lives), so a refreshed, replayed or copied token cannot make another session. The exchange needs the exact UI `Origin` and a JSON body, which prevents login CSRF against this API.
+- A created wallet's address is taken only from the signed identity token, only for entries Privy marks as its own Ethereum wallets. The first one is permanent for the account.
+- Each Privy user id is its own account; nothing is linked by email. A sign-in always creates a new session token and ends the previous one.
 - Who manages an endpoint and who is paid are stored separately; being paid gives no control, and the KV copy of an account's endpoint is never claimable by the wallet it pays.
 - Changing a payout needs a sign-in less than 10 minutes old, checked before any RPC call. Zero, precompile, burn, system and token addresses are refused; contracts need confirmation.
-- Moving an endpoint from a wallet to a Google or GitHub account needs that wallet's signature over a single-use message naming the endpoint, which cannot be used to sign in.
+- Moving an endpoint from a wallet to a Privy account needs that wallet's signature over a single-use message naming the endpoint, which cannot be used to sign in.
 - Every endpoint and issue route checks ownership; someone else's endpoint is a 404.
 - Stored keys are never returned, and changing the base URL requires entering the key again or removing it. Base URLs are SSRF-checked on create, edit and every proxied request.
 - Rate limits fail closed. Refund and unclear records are moved atomically.
@@ -77,11 +79,13 @@ Primary rate-limit control should be Cloudflare WAF rules in front of the Worker
 - **x402 resource is not signed.** The EIP-3009 signature covers amount, recipient and nonce, not `resource`. An unused authorization whose payload omits `resource` can be spent once at another endpoint of the same seller with the same price.
 - **x402 unconfirmed settlements.** Recorded in `pimpp:settlements-unknown:<endpointId>` and resolved by hand. A Worker that dies between the claim and the response leaves the authorization claimed, possibly settled, with no record.
 - **Unauthenticated registration.** Anyone can register an endpoint, naming any recipient. With the console on, the named wallet can claim that endpoint, and then controls it, including adding routes that use its stored key. Without the console the owner is informational only.
-- **Scripts on the UI origin.** Any script running on the console's origin (`https://pimpp.dev`) can use the API as the signed-in seller. That site publishes articles from an external service automatically; its sanitizer and Content-Security-Policy are the defences. Stored keys cannot be read or sent elsewhere, but during the 10 minutes after a sign-in such a script can change a payout address.
+- **Scripts on the UI origin.** Any script running on the console's origin (`https://pimpp.dev`) can use the API as the signed-in seller, and could pose as the console to Privy. That site publishes articles from an external service automatically; its sanitizer and Content-Security-Policy (articles allow only same-origin scripts and connections; `/console` cannot be framed) are the defences, and the UI keeps Privy tokens in memory only, so a withdrawal needs a sign-in in that tab. Move the console to its own host before linking it publicly. Stored keys cannot be read or sent elsewhere, but during the 10 minutes after a sign-in such a script can change a payout address.
 - **Smart-wallet sign-in trusts the RPC.** A malicious `BASE_RPC_URL` could sign in as any wallet, including its fresh-sign-in window, so it could change that wallet's payout addresses; stored keys still cannot be read or redirected.
 - **Stolen sessions.** Without a fresh sign-in a stolen session can still pause, delete, lower prices or open more paths of an endpoint with a stored key, and point the base URL elsewhere if the key is removed or replaced.
-- **What "fresh" proves.** For Google and GitHub it means the provider just confirmed the same account in this browser; neither reliably asks for a password again. It stops someone holding only a stolen pimpp cookie, not someone at the unlocked computer.
-- **Provider accounts.** Whoever controls the Google or GitHub account controls its endpoints. Losing it means losing the console, not the money: payouts keep going to the address. There is no recovery; make a new endpoint.
+- **What "fresh" proves.** For email, Google and GitHub it means a Privy session that began at a real login and had not been exchanged before, with a token under 5 minutes old. The provider need not have asked for a password again. It stops someone holding only a stolen pimpp cookie, not someone at the unlocked computer.
+- **Privy is trusted.** It could issue a token for any user of the app, and so sign in as that seller and change a payout. Its outage stops sign-in by these methods and withdrawals; payments do not depend on it.
+- **Provider accounts.** Whoever controls the email, Google or GitHub account controls its endpoints and its created wallet. Losing it means losing the console; payouts keep going to the address. There is no recovery, by pimpp or Privy, for a created wallet whose key was not exported.
+- **Created wallet.** The key is split between shares that are joined only inside Privy's secure hardware for a request the user authorised; pimpp cannot move the money. Code served by the console could still trick a seller into signing. Deleting the Privy app or a user strands the money.
 - **Wrong payout addresses.** One that passes the checks cannot be detected or undone, and a malicious `BASE_RPC_URL` could hide that an address is a contract.
 - **Phished signatures.** A signature obtained by a look-alike site works for sign-in or for moving the endpoint it names; wallets warn when the domain does not match.
 - **Challenge on failed `usdcbase` verification.** When a credential fails verification, mppx answers 500 with a `WWW-Authenticate` challenge that the gateway never stored. A client that paid that challenge would not be served. (Not sent for replaced prices or paused endpoints.)

@@ -1,5 +1,7 @@
 # Console accounts: Google and GitHub sign-in, separate payout address (backend)
 
+Superseded for sign-in by [console-privy.md](console-privy.md): the Google and GitHub OAuth code was removed.
+
 Status: ready to implement. Branch `feat/x402-evm`. Planned 2026-12-29. The UI half is `docs/plans/console-accounts-ui.md` in the landing repo; the two share only Appendix A.
 
 ## 0. Rules for the implementer

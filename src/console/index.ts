@@ -9,7 +9,8 @@ import { registerAuthRoutes } from './auth.js'
 import { getClientConfig, getConsoleConfig } from './config.js'
 import { registerEndpointRoutes } from './endpoints.js'
 import { registerIssueRoutes } from './issues.js'
-import { isCallbackPath, registerOAuthRoutes } from './oauth.js'
+import { registerPrivyAuthRoutes } from './privy-auth.js'
+import { registerWalletRoutes } from './wallet.js'
 import { ConsoleError, type ConsoleContext, type ConsoleEnv, errorResponse, notFound, safeDetail } from './http.js'
 
 export const consoleApp = new Hono<ConsoleEnv>()
@@ -32,14 +33,8 @@ consoleApp.use('*', async (c, next) => {
   // origin is never reflected.
   const allowed = c.req.header('origin') === config.consoleOrigin
   const method = c.req.method
-  // A provider sends the browser back with a navigation, which carries no `Origin`. The signed
-  // state cookie guards it instead, and no script gets to read the answer.
-  const callback = method === 'GET' && isCallbackPath(c.env, c.req.path)
   let response: Response
-  if (callback) {
-    await next()
-    response = c.res
-  } else if (!allowed) {
+  if (!allowed) {
     response = errorResponse(c, new ConsoleError(403, 'bad_origin', 'This request is not allowed from here.'))
   } else if (method === 'OPTIONS') {
     response = new Response(null, {
@@ -62,7 +57,7 @@ consoleApp.use('*', async (c, next) => {
   if (config.publicOrigin.startsWith('https:')) {
     response.headers.set('strict-transport-security', 'max-age=31536000')
   }
-  if (allowed && !callback) {
+  if (allowed) {
     response.headers.set('access-control-allow-origin', config.consoleOrigin)
     response.headers.set('access-control-allow-credentials', 'true')
     response.headers.set('access-control-expose-headers', 'Retry-After')
@@ -78,7 +73,8 @@ consoleApp.onError((error, c) => {
 
 consoleApp.get('/config', (c) => c.json(getClientConfig(c.env, c.get('config'))))
 registerAuthRoutes(consoleApp)
-registerOAuthRoutes(consoleApp)
+registerPrivyAuthRoutes(consoleApp)
+registerWalletRoutes(consoleApp)
 registerEndpointRoutes(consoleApp)
 registerIssueRoutes(consoleApp)
 

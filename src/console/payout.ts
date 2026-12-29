@@ -25,8 +25,21 @@ const TOKENS = new Set(
 /** EIP-7702: an ordinary account that delegates to code still controls what it receives. */
 const DELEGATION = /^0xef0100[0-9a-fA-F]{40}$/
 
+/** What the address is for: it decides the wording of the refusals that mention the money. */
+export type AddressPurpose = 'payout' | 'send'
+
+const LOST = {
+  payout: 'Money sent to that address is lost. Enter your own wallet address.',
+  send: 'Money sent to that address is lost. Check where you want to send it.',
+}
+const CONTRACT = {
+  payout:
+    'That address is a contract on Base. Continue only if it is a smart wallet you control, such as a Safe. Token and exchange contracts lose the money.',
+  send: 'That address is a contract on Base. Continue only if you know it accepts USDC, such as a Safe. Token and other contracts can lose the money.',
+}
+
 /** The checksummed address, or a 400. No network. */
-export function parsePayout(value: string): `0x${string}` {
+export function parsePayout(value: string, purpose: AddressPurpose = 'payout'): `0x${string}` {
   const text = value.trim()
   if (!/^0x[0-9a-fA-F]{40}$/.test(text)) {
     throw invalidRequest(
@@ -41,21 +54,19 @@ export function parsePayout(value: string): `0x${string}` {
   }
   const number = BigInt(text)
   if (number <= LOW_ADDRESS_MAX || (number >= SYSTEM_FIRST && number <= SYSTEM_LAST) || TOKENS.has(text.toLowerCase())) {
-    throw invalidRequest('Money sent to that address is lost. Enter your own wallet address.', 'payout')
+    throw invalidRequest(LOST[purpose], 'payout')
   }
   return getAddress(text)
 }
 
 /** 422 `confirm_payout` for a contract on Base, or when that could not be checked. */
-export async function checkPayout(env: Bindings, address: `0x${string}`) {
+export async function checkPayout(env: Bindings, address: `0x${string}`, purpose: AddressPurpose = 'payout') {
   const code = await readCode(env, address)
   if (code === null) {
     throw confirmPayout('We could not check that address right now. Check every character before you continue.')
   }
   if (code === '0x' || DELEGATION.test(code)) return
-  throw confirmPayout(
-    'That address is a contract on Base. Continue only if it is a smart wallet you control, such as a Safe. Token and exchange contracts lose the money.',
-  )
+  throw confirmPayout(CONTRACT[purpose])
 }
 
 async function readCode(env: Bindings, address: `0x${string}`) {
